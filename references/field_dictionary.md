@@ -9,7 +9,7 @@
 | `head` | `graph`, `assertion`, `provenance`, `pubinfo` | 声明 `np:Nanopublication` 类型及四图关联 URI |
 | `assertion` | `statement`, `subject`, `predicate`, `predicate_uri`, `object`, `polarity`, `conditions`, `confidence`, `confidence_rationale` | **原子可判真断言**：单句可独立判真（建议 ≤260 字，>480 字或 ≥3 句硬拦截）；关系词映射到 `controlled_vocabulary.json` 的 RO/SIO URI |
 | `provenance` | `source` (`title`, `authors`, `year`, `doi`, `source_file`, `source_sha256_16`), `evidence[]` (`anchor`, `page`, `section`, `evidence_type`, `quote`) | 绑定**最小充分证据五元组**与原文物理定位，区分 `direct_evidence`、`quantitative_measurement`、`indirect_inference` 与 `negative_or_null_observation` |
-| `pubinfo` | `created_at`, `creator`, `case_id` | 生成时间戳、`weekly-skill/nanopub-4.0.0` 版本标识与任务 ID |
+| `pubinfo` | `created_at`, `creator`, `case_id` | 生成时间戳、`weekly-skill/nanopub-5.0.0` 版本标识与任务 ID |
 
 ## 2. 断言粒度判据（Atomic Granularity）
 

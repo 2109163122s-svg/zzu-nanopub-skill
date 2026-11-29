@@ -1,6 +1,6 @@
 {
   "schema": "weekly-skill.nanopub_vocab/4",
-  "version": "4.0.0",
+  "version": "5.0.0",
   "fallback_predicate": {
     "uri": "http://semanticscience.org/resource/SIO_000001",
     "label": "is related to (domain-specific normalized predicate)"

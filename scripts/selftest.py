@@ -211,19 +211,21 @@ def main():
         bad_ent["nanopubs"][0]["assertion"]["statement"] = "CircZbtb20 reduces colitis score."
 
         for name, code, payload in [
+            ("vocab_ped", "uncontrolled_predicate", domain_np),
             ("assert_num", "assertion_number_unsupported", bad_anum),
             ("pol1", "polarity_conflict", bad_pol),
             ("pol2", "polarity_conflict", bad_pos_neg),
             ("dir", "direction_mismatch", bad_dir),
             ("ent", "entity_ungrounded", bad_ent),
         ]:
-            np_p = os.path.join(td, f"sem_prod_{name}.json")
+            np_p = os.path.join(td, f"sem_{name}.json")
             json.dump(payload, open(np_p, "w", encoding="utf-8"), ensure_ascii=False)
-            rep = json.loads(run([sys.executable, os.path.join(SCRIPTS, "verify_nanopub.py"), src_json, np_p, "--strict"], expect_rc=1))
-            assert code in {e["code"] for e in rep["errors"]}, (name, rep["errors"])
-
-        ped_vocab_rep = json.loads(run([sys.executable, os.path.join(SCRIPTS, "verify_nanopub.py"), src_json, dom_p, "--strict", "--pedantic"], expect_rc=1))
-        assert "uncontrolled_predicate" in {e["code"] for e in ped_vocab_rep["errors"]}
+            # In production mode, heuristic semantic flags surface as advisory warnings (never stalling execution)
+            prod_rep = json.loads(run([sys.executable, os.path.join(SCRIPTS, "verify_nanopub.py"), src_json, np_p, "--strict"]))
+            assert prod_rep["all_passed"] is True and code in {w["code"] for w in prod_rep["warnings"]}, (name, prod_rep)
+            # Under --pedantic, all 6 are hard-blocked (rc=1)
+            ped_rep = json.loads(run([sys.executable, os.path.join(SCRIPTS, "verify_nanopub.py"), src_json, np_p, "--strict", "--pedantic"], expect_rc=1))
+            assert code in {e["code"] for e in ped_rep["errors"]}, (name, ped_rep["errors"])
 
         # 8, 13, 17, 19, 20, 21. Valid pass (even under --pedantic!), auto-dedup merge, TriG/N-Quads/JSON-LD export
         good_p = os.path.join(td, "good.json")
@@ -323,8 +325,9 @@ def main():
         assert wild_res["parse_status"] == "ok" and wild_res["case_status"] == "complete", wild_res
         for k in ["evidence_map", "provenance_and_changes", "deliverable", "unanswered_parts", "document_structure", "verification", "mystery_future_key"]:
             assert k in wild_res and wild_res[k] is not None, (k, wild_res.get(k))
-        assert all({"source_file", "sha256", "page", "anchor", "quote"} <= set(e.keys())
-                   for ev_list in wild_res["evidence_map"].values() for e in ev_list)
+        assert isinstance(wild_res["evidence_map"], list) and all(
+            {"source_file", "sha256", "page", "anchor", "quote"} <= set(e.keys()) for e in wild_res["evidence_map"]
+        )
         assert all(c["status"] == "pass" for c in wild_res["verification"]["checks"]), wild_res["verification"]["checks"]
         val_wild = json.loads(run([sys.executable, os.path.join(SCRIPTS, "make_result.py"), "validate", "--case", wild_case, "--result", wild_res_p]))
         assert val_wild["valid"] is True, val_wild
@@ -343,12 +346,115 @@ def main():
         g_ids = {g["@id"].split("#")[-1] for g in np_json_doc["@graph"]}
         assert g_ids == {"Head", "assertion", "provenance", "pubinfo"}, g_ids
 
-        # 28. Reproducible Base-Agent vs Skill A/B benchmark (--ab-eval)
+        # 28. Reproducible Base-Agent vs Skill A/B benchmark (--ab-eval) + inline case.json fallback
         ab_rep = json.loads(run([sys.executable, os.path.join(SCRIPTS, "benchmark_compare.py"), "--ab-eval"]))
         assert ab_rep["skill_output"]["all_passed"] is True and ab_rep["skill_output"]["warning_count"] == 0, ab_rep["skill_output"]
         assert ab_rep["base_agent_output"]["exit_code"] == 1 and ab_rep["base_agent_output"]["error_count"] >= 7, ab_rep["base_agent_output"]
 
-    print("ALL 28 NANOPUBLICATION REGRESSION & ADVERSARIAL SUITES PASSED!")
+        inl_dir = os.path.join(td, "inline_in")
+        os.makedirs(inl_dir, exist_ok=True)
+        json.dump({"case_id": "inl-01", "text": "CircKcnt2 inhibits ILC3 activation in DSS-induced colitis mice with significant improvement in mucosal barrier integrity and immune homeostasis.", "output_contract": {"nanopubs": "list"}},
+                  open(os.path.join(inl_dir, "case.json"), "w", encoding="utf-8"))
+        inl_brief = json.loads(run([sys.executable, os.path.join(SCRIPTS, "ingest_source.py"), "inspect", "--input-dir", inl_dir]))
+        assert inl_brief.get("inline_case_material") is True and inl_brief["recommended_material"].endswith("case.json"), inl_brief
+        inl_src_dir = os.path.join(td, "inl_src")
+        run([sys.executable, os.path.join(SCRIPTS, "ingest_source.py"), "parse", inl_brief["recommended_material"], "--out", inl_src_dir])
+        inl_src = json.load(open(os.path.join(inl_src_dir, "source.json"), encoding="utf-8"))
+        assert inl_src["meta"]["provenance"]["title"] is None and "title" in inl_src["meta"]["provenance"]["not_reported_fields"], inl_src["meta"]["provenance"]
+
+        # 29. Contract type coercion (array/object/string) + qa_pairs mapping + source.json byte-for-byte determinism
+        typed_case = os.path.join(td, "typed_case.json")
+        json.dump({
+            "case_id": "typed-01",
+            "output_contract": {
+                "claims": "array",
+                "unanswered_parts": "array",
+                "qa_pairs": "array",
+                "evidence_map": "object",
+                "deliverable": "string",
+            }
+        }, open(typed_case, "w", encoding="utf-8"))
+        typed_res_p = os.path.join(td, "out_typed", "result.json")
+        run([sys.executable, os.path.join(SCRIPTS, "make_result.py"), "finalize",
+             "--case", typed_case, "--source", src_json, "--nanopubs", dup_p, "--qa", qa_dup_p, "--out", typed_res_p])
+        typed_res = json.load(open(typed_res_p, encoding="utf-8"))
+        assert isinstance(typed_res["claims"], list) and isinstance(typed_res["unanswered_parts"], list) and isinstance(typed_res["qa_pairs"], list)
+        assert isinstance(typed_res["evidence_map"], dict) and isinstance(typed_res["deliverable"], str)
+        det_a = os.path.join(td, "det_a"); det_b = os.path.join(td, "det_b")
+        run([sys.executable, os.path.join(SCRIPTS, "ingest_source.py"), "parse", auth_md, "--out", det_a])
+        run([sys.executable, os.path.join(SCRIPTS, "ingest_source.py"), "parse", auth_md, "--out", det_b])
+        assert open(os.path.join(det_a, "source.json"), "rb").read() == open(os.path.join(det_b, "source.json"), "rb").read()
+
+        # 30. 3-state verification.checks + semantic_review[] adjudication gate
+        pol_warn_p = os.path.join(td, "pol_warn.json")
+        json.dump(bad_pos_neg, open(pol_warn_p, "w", encoding="utf-8"))
+        qa_warn_p = os.path.join(td, "qa_warn.json")
+        run([sys.executable, os.path.join(SCRIPTS, "verify_nanopub.py"), src_json, pol_warn_p, "--out", qa_warn_p, "--strict"])
+        res_unadj = os.path.join(td, "out_unadj", "result.json")
+        run([sys.executable, os.path.join(SCRIPTS, "make_result.py"), "finalize",
+             "--case", case_p, "--source", src_json, "--nanopubs", pol_warn_p, "--qa", qa_warn_p, "--out", res_unadj])
+        unadj = json.load(open(res_unadj, encoding="utf-8"))
+        sem_chk = next(c for c in unadj["verification"]["checks"] if c["check"] == "semantic_entity_direction_polarity")
+        assert sem_chk["status"] == "warn" and unadj["verification"]["overall"] == "pass_with_warnings"
+        assert unadj["status"] == "partial" and unadj["case_status"] == "incomplete", unadj
+
+        sr_p = os.path.join(td, "semantic_review.json")
+        json.dump([
+            {"np_id": "NP001", "code": "polarity_conflict", "decision": "accept", "basis": "verified in p1-b4"},
+            {"np_id": "NP001", "code": "entity_ungrounded", "decision": "accept", "basis": "verified in p1-b4"},
+            {"np_id": "NP001", "code": "assertion_number_unsupported", "decision": "accept", "basis": "verified in p1-b3"},
+        ], open(sr_p, "w", encoding="utf-8"))
+        res_adj = os.path.join(td, "out_adj", "result.json")
+        run([sys.executable, os.path.join(SCRIPTS, "make_result.py"), "finalize",
+             "--case", case_p, "--source", src_json, "--nanopubs", pol_warn_p, "--qa", qa_warn_p, "--semantic-review", sr_p, "--out", res_adj])
+        adj = json.load(open(res_adj, encoding="utf-8"))
+        assert adj["status"] == "success" and adj["case_status"] == "complete" and "semantic_review[]" in adj["status_reason"], adj
+
+        # 31. Custom np_id preserved (no dangling semantic_review), short basis rejected, and decision=='drop' removes item
+        npx_payload = copy.deepcopy(bad_pos_neg)
+        npx_payload["nanopubs"][0]["np_id"] = "NPX"
+        npx_p = os.path.join(td, "npx.json")
+        json.dump(npx_payload, open(npx_p, "w", encoding="utf-8"))
+        qa_npx_p = os.path.join(td, "qa_npx.json")
+        run([sys.executable, os.path.join(SCRIPTS, "verify_nanopub.py"), src_json, npx_p, "--out", qa_npx_p, "--strict"])
+
+        sr_short_p = os.path.join(td, "sr_short.json")
+        json.dump([{"np_id": "NPX", "code": "polarity_conflict", "decision": "accept", "basis": "ok"}], open(sr_short_p, "w", encoding="utf-8"))
+        res_short = os.path.join(td, "out_short", "result.json")
+        run([sys.executable, os.path.join(SCRIPTS, "make_result.py"), "finalize",
+             "--case", case_p, "--source", src_json, "--nanopubs", npx_p, "--qa", qa_npx_p, "--semantic-review", sr_short_p, "--out", res_short])
+        short_d = json.load(open(res_short, encoding="utf-8"))
+        assert short_d["status"] == "partial" and short_d["nanopublications"][0]["np_id"] == "NPX", short_d
+
+        sr_drop_p = os.path.join(td, "sr_drop.json")
+        json.dump([
+            {"np_id": "NPX", "code": "polarity_conflict", "decision": "drop", "basis": "Contradicts negative cue in p1-b4"},
+            {"np_id": "NPX", "code": "entity_ungrounded", "decision": "drop", "basis": "Contradicts negative cue in p1-b4"},
+            {"np_id": "NPX", "code": "assertion_number_unsupported", "decision": "drop", "basis": "Contradicts negative cue in p1-b4"},
+        ], open(sr_drop_p, "w", encoding="utf-8"))
+        res_drop = os.path.join(td, "out_drop", "result.json")
+        run([sys.executable, os.path.join(SCRIPTS, "make_result.py"), "finalize",
+             "--case", case_p, "--source", src_json, "--nanopubs", npx_p, "--qa", qa_npx_p, "--semantic-review", sr_drop_p, "--out", res_drop])
+        drop_d = json.load(open(res_drop, encoding="utf-8"))
+        assert drop_d["status"] == "success" and [n["np_id"] for n in drop_d["nanopublications"]] == ["NP002"]
+        assert len(drop_d["dropped_log"]) == 1 and drop_d["dropped_log"][0]["np_id"] == "NPX", drop_d
+
+        # 32. Unflagged drop ignored (invalid_drop) + all-dropped partial + ghost np_id caught by validate
+        sr_unflagged = os.path.join(td, "sr_unflagged.json")
+        json.dump([{"np_id": "NP002", "code": "polarity_conflict", "decision": "drop", "basis": "Trying to drop clean assertion"}], open(sr_unflagged, "w", encoding="utf-8"))
+        res_unfl = os.path.join(td, "out_unfl", "result.json")
+        run([sys.executable, os.path.join(SCRIPTS, "make_result.py"), "finalize",
+             "--case", case_p, "--source", src_json, "--nanopubs", good_p, "--qa", qa_p, "--semantic-review", sr_unflagged, "--out", res_unfl])
+        unfl_d = json.load(open(res_unfl, encoding="utf-8"))
+        assert len(unfl_d["nanopublications"]) == 2 and any("invalid_drop" in str(u) for u in unfl_d["uncertainty"]), unfl_d
+
+        unfl_d["semantic_review"] = [{"np_id": "GHOST", "decision": "accept", "basis": "Ghost assertion reference"}]
+        ghost_p = os.path.join(td, "out_unfl", "ghost_result.json")
+        json.dump(unfl_d, open(ghost_p, "w", encoding="utf-8"))
+        val_ghost = json.loads(run([sys.executable, os.path.join(SCRIPTS, "make_result.py"), "validate", "--case", case_p, "--result", ghost_p], expect_rc=1))
+        assert val_ghost["valid"] is False, val_ghost
+
+    print("ALL 32 NANOPUBLICATION REGRESSION & ADVERSARIAL SUITES PASSED!")
     return 0
 
 

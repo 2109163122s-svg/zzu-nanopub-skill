@@ -72,6 +72,55 @@ def extract_contract_keys(case: dict) -> list[str]:
     return []
 
 
+def extract_contract_types(case: dict) -> dict[str, str]:
+    oc = case.get("output_contract")
+    types: dict[str, str] = {}
+    if isinstance(oc, list):
+        for it in oc:
+            if isinstance(it, dict):
+                k = it.get("name") or it.get("field") or it.get("key")
+                t = it.get("type") or it.get("kind")
+                if k and isinstance(t, str):
+                    types[str(k)] = t.lower()
+    elif isinstance(oc, dict):
+        props = oc.get("properties") or (oc.get("fields") if isinstance(oc.get("fields"), dict) else None)
+        if isinstance(props, dict):
+            for k, v in props.items():
+                if isinstance(v, dict) and isinstance(v.get("type"), str):
+                    types[str(k)] = v["type"].lower()
+                elif isinstance(v, str):
+                    types[str(k)] = v.lower()
+        elif isinstance(oc.get("fields"), list):
+            return extract_contract_types({"output_contract": oc["fields"]})
+        else:
+            for k, v in oc.items():
+                if isinstance(v, str):
+                    types[str(k)] = v.lower()
+                elif isinstance(v, dict) and isinstance(v.get("type"), str):
+                    types[str(k)] = v["type"].lower()
+    return types
+
+
+def coerce_contract_type(val, typ: str):
+    if typ in ("array", "list"):
+        if isinstance(val, list):
+            return val
+        if isinstance(val, dict):
+            merged = []
+            for v in val.values():
+                if isinstance(v, list):
+                    merged.extend(v)
+                elif v not in (None, ""):
+                    merged.append(v)
+            return merged
+        return [val] if val not in (None, "") else []
+    if typ in ("object", "dict"):
+        return val if isinstance(val, dict) else {"value": val}
+    if typ in ("string", "str"):
+        return val if isinstance(val, str) else json.dumps(val, ensure_ascii=False)
+    return val
+
+
 def case_id_of(case: dict) -> str:
     return str(case.get("case_id") or case.get("id") or "unknown_case")
 
@@ -177,9 +226,18 @@ def build_nanopub_graphs(payload: dict, source: dict, vocab: dict, case_id: str)
     doi_uri = f"https://doi.org/{prov_meta['doi']}" if prov_meta.get("doi") else f"urn:source:{sha_prefix}"
 
     pol_counts, evtype_counts = Counter(), Counter()
+    used_ids = set()
 
     for idx, item in enumerate(items, 1):
-        np_id = f"NP{idx:03d}"
+        raw_id = str(item.get("np_id") or "").strip()
+        if re.fullmatch(r"[A-Za-z][A-Za-z0-9_\-]{0,23}", raw_id) and raw_id not in used_ids:
+            np_id = raw_id
+        else:
+            np_id = f"NP{idx:03d}"
+            while np_id in used_ids:
+                idx += 1
+                np_id = f"NP{idx:03d}"
+        used_ids.add(np_id)
         asrt = item.get("assertion") if isinstance(item.get("assertion"), dict) else item
         canon = item["_canon_pred"]
         pred_uri = (preds.get(canon) or {}).get("uri") or fallback_uri
@@ -240,7 +298,7 @@ def build_nanopub_graphs(payload: dict, source: dict, vocab: dict, case_id: str)
             "pubinfo": {
                 "@id": g_pub, "@type": "np:PublicationInfo", "graph": g_pub,
                 "dcterms:created": ts, "created_at": ts,
-                "creator": "weekly-skill/nanopub-4.0.0", "case_id": case_id,
+                "creator": "weekly-skill/nanopub-5.0.0", "case_id": case_id,
             },
         }
         graphs.append(np_obj)
@@ -414,6 +472,12 @@ def render_nanopubs_md(np_doc: dict, payload: dict) -> str:
             lines.append(f"- 将重复条目 `{d['merged_from']}` 归并至 `{d['into']}`（`{d['triple']}`，新增合并证据 {d['added_evidence_count']} 处）")
         lines.append("")
 
+    if payload.get("dropped_log"):
+        lines.extend(["## 5b. 语义复核剔除记录（Semantic Review Dropped）", ""])
+        for d in payload["dropped_log"]:
+            lines.append(f"- 已剔除 `{d['np_id']}`（`{d.get('code', 'semantic')}`）：{d.get('basis', '')}")
+        lines.append("")
+
     if payload.get("not_reported") or payload.get("uncertainty") or payload.get("conflicts"):
         lines.extend(["## 6. 未报告、不确定性与冲突说明", ""])
         for x in (payload.get("not_reported") or []):
@@ -451,6 +515,51 @@ def cmd_finalize(a):
 
     out_dir = a.out_dir or os.path.dirname(os.path.abspath(a.out))
     os.makedirs(out_dir, exist_ok=True)
+
+    # Load optional semantic_review[] before building graphs so decision=='drop' removes invalid assertions
+    sem_rev_path = getattr(a, "semantic_review", None) or os.path.join(os.path.dirname(os.path.abspath(a.nanopubs)), "semantic_review.json")
+    sem_review = []
+    if sem_rev_path and os.path.exists(sem_rev_path):
+        sr_raw = load_json(sem_rev_path)
+        sem_review = sr_raw.get("semantic_review", sr_raw) if isinstance(sr_raw, dict) else (sr_raw if isinstance(sr_raw, list) else [])
+    elif isinstance(ans, dict) and isinstance(ans.get("semantic_review"), list):
+        sem_review = ans["semantic_review"]
+    elif isinstance(payload.get("semantic_review"), list):
+        sem_review = payload["semantic_review"]
+
+    SEM_WARN_CODES = {"entity_ungrounded", "direction_mismatch", "polarity_conflict", "assertion_number_unsupported"}
+    qa_warnings = (qa.get("warnings") or []) if qa else []
+    qa_warn_pairs = {(w.get("code"), w.get("np_id")) for w in qa_warnings}
+    qa_warn_ids = {w.get("np_id") for w in qa_warnings if w.get("np_id")}
+
+    valid_reviews = [
+        r for r in sem_review
+        if isinstance(r, dict)
+        and r.get("decision") in ("accept", "fix", "drop")
+        and len(str(r.get("basis") or "").strip()) >= 12
+    ]
+    drop_by_id = {}
+    invalid_drops = []
+    for r in valid_reviews:
+        if r.get("decision") == "drop" and r.get("np_id"):
+            rid, rcode = str(r["np_id"]), r.get("code")
+            if (rcode and (rcode, rid) in qa_warn_pairs) or (not rcode and rid in qa_warn_ids):
+                drop_by_id[rid] = r
+            else:
+                invalid_drops.append(f"invalid_drop ignored for {rid} ({rcode or 'no_code'}): not flagged in qa.warnings[]")
+    dropped_log = []
+    if drop_by_id:
+        kept_items = []
+        for idx_r, raw_it in enumerate(payload.get("nanopubs") or payload.get("assertions") or [], 1):
+            rid = str(raw_it.get("np_id") or f"NP{idx_r:03d}").strip()
+            if rid in drop_by_id:
+                r = drop_by_id[rid]
+                dropped_log.append({"np_id": rid, "code": r.get("code"), "basis": r.get("basis")})
+            else:
+                kept_items.append(raw_it)
+        payload = dict(payload)
+        payload["nanopubs"] = kept_items
+        payload["dropped_log"] = dropped_log
 
     np_doc, nq_text, trig_text = build_nanopub_graphs(payload, source, vocab, case_id_of(case))
     np_md = render_nanopubs_md(np_doc, payload)
@@ -558,6 +667,19 @@ def cmd_finalize(a):
             res[k] = {"uncertainty": res["uncertainty"], "not_reported": res["not_reported"], "conflicts": res["conflicts"]}
         elif any(w in lk for w in ("stat", "metric", "coverage", "scope", "count")):
             res[k] = np_doc["summary_stats"]
+        elif any(w in lk for w in ("qa_pair", "qa_list", "question")):
+            res[k] = (
+                ans.get(k) or ans.get("qa_pairs")
+                or [
+                    {
+                        "np_id": g["np_id"],
+                        "question": f"What is the verified relationship between {g['assertion']['subject']} and {g['assertion']['object']}?",
+                        "answer": g["assertion"]["statement"],
+                        "evidence": g["provenance"]["evidence"],
+                    }
+                    for g in np_doc["nanopubs"]
+                ]
+            )
         elif any(w in lk for w in ("qa", "verif", "quality", "check", "valid")):
             res[k] = qa or {"status": "not_run"}
         elif any(w in lk for w in ("deliverable", "report", "markdown", "note", "summary", "overview", "answer", "analysis", "text")):
@@ -574,6 +696,11 @@ def cmd_finalize(a):
                 "provenance": np_doc["provenance"],
             }
 
+    contract_types = extract_contract_types(case)
+    for k in contract_keys:
+        if k in contract_types and res.get(k) is not None:
+            res[k] = coerce_contract_type(res[k], contract_types[k])
+
     if qa:
         res["qa_summary"] = {
             "all_passed": qa.get("all_passed"),
@@ -581,6 +708,26 @@ def cmd_finalize(a):
             "warning_count": qa.get("warning_count"),
             "metrics": qa.get("metrics"),
         }
+
+    if sem_review:
+        res["semantic_review"] = sem_review
+    if dropped_log:
+        res["dropped_log"] = dropped_log
+        for d in dropped_log:
+            res["uncertainty"].append(f"dropped {d['np_id']} ({d.get('code')}): {d.get('basis')}")
+    for inv_d in invalid_drops:
+        res["uncertainty"].append(inv_d)
+
+    sem_warns = [w for w in qa_warnings if w.get("code") in SEM_WARN_CODES]
+    reviewed_pairs = {
+        (r.get("code"), r.get("np_id"))
+        for r in valid_reviews
+    }
+    reviewed_ids = {r.get("np_id") for r in valid_reviews if not r.get("code")}
+    unadjudicated = [
+        w for w in sem_warns
+        if (w.get("code"), w.get("np_id")) not in reviewed_pairs and w.get("np_id") not in reviewed_ids
+    ]
 
     explicit_status = ans.get("status") if isinstance(ans, dict) else None
     if explicit_status in VALID_STATUSES:
@@ -594,17 +741,30 @@ def cmd_finalize(a):
     elif not qa.get("all_passed"):
         res["status"] = "partial"
         res["status_reason"] = f"QA reported {qa.get('error_count')} unresolved hard error(s)"
+    elif unadjudicated and explicit_status not in ("refused", "failed", "undeterminable"):
+        res["status"] = "partial"
+        flagged_tags = [f"{w.get('np_id')}:{w.get('code')}" for w in unadjudicated]
+        res["status_reason"] = (
+            f"{len(unadjudicated)} advisory semantic warning(s) not adjudicated in semantic_review[]: {', '.join(flagged_tags[:6])}"
+        )
+        for tag in flagged_tags:
+            if tag not in res["uncertainty"]:
+                res["uncertainty"].append(f"unadjudicated semantic warning ({tag})")
+    elif np_doc["count"] == 0 and explicit_status not in ("refused", "failed", "undeterminable"):
+        res["status"] = "partial"
+        res["status_reason"] = "all assertions dropped after semantic_review adjudication"
     elif qa.get("all_passed"):
         if explicit_status not in ("refused", "failed", "undeterminable"):
             res["status"] = "success"
             n_unc = len(res.get("uncertainty") or [])
+            rev_note = f"; {len(sem_review)} semantic warning(s) adjudicated in semantic_review[]" if sem_warns and sem_review else ""
             if n_unc:
                 res["status_reason"] = (
-                    f"{np_doc['count']} atomic nanopublication(s) verified ({qa['metrics']['evidence_verified']} anchors passed; "
+                    f"{np_doc['count']} atomic nanopublication(s) verified ({qa['metrics']['evidence_verified']} anchors passed{rev_note}; "
                     f"{n_unc} declared uncertainty/caveat item(s))"
                 )
             else:
-                res["status_reason"] = f"{np_doc['count']} atomic nanopublication(s) verified ({qa['metrics']['evidence_verified']} anchors passed)"
+                res["status_reason"] = f"{np_doc['count']} atomic nanopublication(s) verified ({qa['metrics']['evidence_verified']} anchors passed{rev_note})"
     elif res.get("status") not in VALID_STATUSES:
         res["status"] = "partial"
 
@@ -612,31 +772,56 @@ def cmd_finalize(a):
     qa_ok = bool(qa and qa.get("all_passed"))
     res["case_status"] = (
         "blocked" if res["status"] in ("refused", "failed", "undeterminable")
-        else ("complete" if (res["status"] == "success" and all_contract_filled and qa_ok) else "incomplete")
+        else ("complete" if (res["status"] == "success" and all_contract_filled and qa_ok and not unadjudicated) else "incomplete")
     )
     err_codes = {e.get("code") for e in (qa.get("errors") or [])} if qa else set()
+    warn_codes = {w.get("code") for w in qa_warnings}
+
+    def tri(codes: set[str]) -> str:
+        if not qa:
+            return "fail"
+        if err_codes & codes:
+            return "fail"
+        if warn_codes & codes:
+            return "warn"
+        return "pass"
+
+    five_tuple_ok = bool(flat_evs) and all(
+        all(e.get(fld) not in (None, "") for fld in ("source_file", "sha256", "page", "anchor", "quote"))
+        for e in flat_evs
+    )
+    src_warns = source.get("quality", {}).get("warnings") or []
+    prov_not_rep = np_doc["provenance"].get("not_reported_fields") or []
+    unc_synced = (len(res["uncertainty"]) >= len(src_warns)) and all(
+        (f"provenance.{f}" in res["not_reported"] or f in res["not_reported"]) for f in prov_not_rep
+    )
+
+    checks = [
+        {"check": "contract_keys_covered", "status": "pass" if all_contract_filled else "fail",
+         "detail": f"{sum(1 for k in contract_keys if res.get(k) is not None)}/{len(contract_keys)} output_contract keys populated & type-coerced"},
+        {"check": "atomic_granularity", "status": tri({"assertion_too_broad"}),
+         "detail": f"{np_doc['count']} single-claim S-P-O assertions (atomic_pass_rate={qa['metrics']['atomic_pass_rate'] if qa else 0.0})"},
+        {"check": "anchor_and_page_valid", "status": tri({"missing_anchor", "page_mismatch"}),
+         "detail": f"{len(flat_evs)} block anchors verified against source.json"},
+        {"check": "verbatim_quote_matched", "status": tri({"quote_mismatch", "missing_quote"}),
+         "detail": "sliding-window verbatim quote check >= 0.85"},
+        {"check": "numeric_fidelity", "status": tri({"number_unsupported", "assertion_number_unsupported"}),
+         "detail": "quote & assertion numeric tokens checked against cited source block"},
+        {"check": "semantic_entity_direction_polarity", "status": tri({"entity_ungrounded", "direction_mismatch", "polarity_conflict"}),
+         "detail": (f"semantic_pass_rate={qa['metrics'].get('semantic_pass_rate', 0.0) if qa else 0.0}; "
+                    f"{len(sem_warns)} advisory item(s), {len(unadjudicated)} unadjudicated")},
+        {"check": "controlled_vocabulary_mapped", "status": ("n/a" if (np_doc["count"] == 0 and dropped_log) else ("fail" if np_doc["count"] == 0 else tri({"uncontrolled_predicate"}))),
+         "detail": f"vocab_mapped_rate={qa['metrics'].get('vocab_mapped_rate', 0.0) if qa else 0.0}; long-tail predicates normalized to SIO_000001"},
+        {"check": "dedup_and_provenance_five_tuple", "status": ("n/a" if (np_doc["count"] == 0 and dropped_log) else ("pass" if five_tuple_ok else "fail")),
+         "detail": f"5-tuple (source_file+sha256+page+anchor+quote) complete={five_tuple_ok}; {len(np_doc['dedup_log'])} duplicate(s) merged"},
+        {"check": "uncertainty_honestly_declared", "status": "pass" if unc_synced else "warn",
+         "detail": f"not_reported={len(res['not_reported'])}, uncertainty={len(res['uncertainty'])}, conflicts={len(res['conflicts'])}"},
+    ]
+    has_fail = any(c["status"] == "fail" for c in checks)
+    has_warn = any(c["status"] == "warn" for c in checks)
     res["verification"] = {
-        "overall": "pass" if (qa_ok and all_contract_filled) else "fail",
-        "checks": [
-            {"check": "contract_keys_covered", "status": "pass" if all_contract_filled else "fail",
-             "detail": f"{sum(1 for k in contract_keys if res.get(k) is not None)}/{len(contract_keys)} output_contract keys populated"},
-            {"check": "atomic_granularity", "status": "pass" if (qa and "assertion_too_broad" not in err_codes) else "fail",
-             "detail": f"{np_doc['count']} single-claim S-P-O assertions"},
-            {"check": "anchor_and_page_valid", "status": "pass" if (qa and not (err_codes & {"missing_anchor", "page_mismatch"})) else "fail",
-             "detail": f"{len(flat_evs)} block anchors verified against source.json"},
-            {"check": "verbatim_quote_matched", "status": "pass" if (qa and not (err_codes & {"quote_mismatch", "missing_quote"})) else "fail",
-             "detail": "sliding-window verbatim quote check >= 0.88"},
-            {"check": "numeric_fidelity", "status": "pass" if (qa and not (err_codes & {"number_unsupported", "assertion_number_unsupported"})) else "fail",
-             "detail": "bidirectional numeric tokens preserved across source, quote, and assertion"},
-            {"check": "semantic_entity_direction_polarity", "status": "pass" if (qa and not (err_codes & {"entity_ungrounded", "direction_mismatch", "polarity_conflict"})) else "fail",
-             "detail": "subject/object grounded, active/passive relation direction & clause-level polarity aligned"},
-            {"check": "controlled_vocabulary_mapped", "status": "pass" if np_doc["count"] > 0 else "fail",
-             "detail": "predicates mapped to RO/SIO URIs via controlled_vocabulary.json"},
-            {"check": "dedup_and_provenance_five_tuple", "status": "pass" if np_doc["count"] > 0 else "fail",
-             "detail": f"file+sha256+page+anchor+quote bound; {len(np_doc['dedup_log'])} duplicate(s) merged"},
-            {"check": "uncertainty_honestly_declared", "status": "pass",
-             "detail": f"not_reported={len(res['not_reported'])}, uncertainty={len(res['uncertainty'])}, conflicts={len(res['conflicts'])}"},
-        ],
+        "overall": "fail" if has_fail else ("pass_with_warnings" if has_warn else "pass"),
+        "checks": checks,
     }
 
     res["artifacts"] = {
@@ -675,6 +860,11 @@ def cmd_validate(case_path: str, result_path: str):
         errors.append("status=='success' but evidence list is empty")
     if PLACEHOLDER_RE.search(json.dumps(res, ensure_ascii=False)):
         errors.append("TODO/TBD/PLACEHOLDER found in result.json")
+    known_ids = {n.get("np_id") for n in (res.get("nanopublications") or []) if isinstance(n, dict)}
+    known_ids.update(d.get("np_id") for d in (res.get("dropped_log") or []) if isinstance(d, dict))
+    for r in (res.get("semantic_review") or []):
+        if isinstance(r, dict) and r.get("np_id") and known_ids and r["np_id"] not in known_ids:
+            errors.append(f"semantic_review references unknown np_id '{r['np_id']}'")
     print(json.dumps({"valid": not errors, "errors": errors, "warnings": warnings}, ensure_ascii=False, indent=2))
     return 0 if not errors else 1
 
@@ -687,7 +877,8 @@ def main(argv=None):
     pf.add_argument("--case", required=True); pf.add_argument("--source", required=True)
     pf.add_argument("--nanopubs", required=True); pf.add_argument("--out", required=True)
     pf.add_argument("--vocab", default=DEFAULT_VOCAB); pf.add_argument("--qa", default=None)
-    pf.add_argument("--answers", default=None); pf.add_argument("--out-dir", default=None)
+    pf.add_argument("--answers", default=None); pf.add_argument("--semantic-review", default=None)
+    pf.add_argument("--out-dir", default=None)
     pv = sub.add_parser("validate"); pv.add_argument("--case", required=True); pv.add_argument("--result", required=True)
     a = ap.parse_args(argv)
     if a.cmd == "init":

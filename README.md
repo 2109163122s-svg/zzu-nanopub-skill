@@ -40,6 +40,6 @@ python3 scripts/benchmark_compare.py --ab-eval
 
 ## 3. 维护信息
 
-- 协议版本：`weekly-skill/nanopub 4.0.0`
+- 协议版本：`weekly-skill/nanopub 5.0.0`
 - 本地实测基准：见 `references/benchmark_results.md`
 - 提交合规：全部为 UTF-8 纯文本文件，无软链、无二进制文件、无预制正式案例答案。

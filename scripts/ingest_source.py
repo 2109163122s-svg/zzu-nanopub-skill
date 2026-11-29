@@ -29,7 +29,7 @@ import time
 import unicodedata
 from collections import Counter, defaultdict
 
-VERSION = "4.0.0"
+VERSION = "5.0.0"
 
 LIGATURES = {
     "\ufb00": "ff", "\ufb01": "fi", "\ufb02": "fl", "\ufb03": "ffi", "\ufb04": "ffl",
@@ -316,12 +316,13 @@ def extract_provenance_meta(path: str, pdf_meta: dict, blocks: list[dict], raw_f
 
     title = (pdf_meta.get("title") or "").strip()
     if not title or len(title) < 4 or re.match(r"^(?:untitled|microsoft|arxiv|document\d*)", title, re.I):
-        # Prefer first non-numbered heading on page 1 (or first readable page), never fallback to filename
+        # Prefer genuine heading on page 1; never fabricate title from a body sentence (>120 chars or sentence-ending punctuation)
         p1_h = next((b["text"] for b in blocks if b["type"] == "heading"
-                     and len(b["text"]) >= 4 and not HEADING_RE.match(b["text"])
+                     and 4 <= len(b["text"]) <= 180 and not HEADING_RE.match(b["text"])
                      and b["text"].lower() not in KNOWN_HEADINGS), None)
         p1_top = next((b["text"] for b in blocks[:4] if b["page"] == 1 and b["type"] in ("heading", "paragraph")
-                       and 8 <= len(b["text"]) <= 220
+                       and 8 <= len(b["text"]) <= 120
+                       and not re.search(r"[\.\?!。？！]$", b["text"].strip())
                        and not b["text"].lower().startswith(("provided proper attribution", "article", "open"))), None)
         title = p1_h or p1_top or None
 
@@ -849,17 +850,24 @@ def cmd_inspect(input_dir: str, out_path: str | None):
                     info["contract_keys"] = list((oc.get("properties") or oc.get("fields") or oc).keys())
                 elif isinstance(oc, list):
                     info["contract_keys"] = [x.get("name") or x.get("field") or x for x in oc]
+                # Fallback: if no separate material file exists and case.json itself embeds text/document/sections
+                if not info["recommended_material"] and any(c.get(k) for k in ("text", "content", "paper", "document", "abstract", "passage", "source_text", "sections")):
+                    info["recommended_material"] = cp
+                    info["inline_case_material"] = True
             except Exception as e:
                 info["case_error"] = str(e)
         tp = os.path.join(input_dir, "task.md")
         if os.path.exists(tp):
             info["task_md_preview"] = open(tp, encoding="utf-8", errors="replace").read()[:3000]
     info["files"] = info["material_files"] + info["instruction_files"]
+    if not info["files"]:
+        info["fatal"] = "no_material"
+        info["message"] = f"No files found in input directory: {info['input_dir']}"
     if out_path:
         os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
         json.dump(info, open(out_path, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
     print(json.dumps(info, ensure_ascii=False, indent=2))
-    return 0
+    return 4 if not info["files"] else 0
 
 
 def build_payload(meta: dict, blocks: list[dict], quality: dict) -> dict:
@@ -1014,15 +1022,16 @@ def main(argv=None):
             json.dump(payload, open(os.path.join(a.out, "quality.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=2)
             print(json.dumps(payload, ensure_ascii=False))
             return code if isinstance(code, int) and code != 0 else 2
-        data["meta"]["elapsed_s"] = round(time.time() - t0, 2)
+        elapsed_s = round(time.time() - t0, 2)
         json.dump(data, open(os.path.join(a.out, "source.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
-        json.dump({"meta": data["meta"], **data["quality"], "counts": dict(Counter(b["type"] for b in data["blocks"]))},
+        json.dump({"meta": {**data["meta"], "elapsed_s": elapsed_s}, **data["quality"],
+                   "counts": dict(Counter(b["type"] for b in data["blocks"]))},
                   open(os.path.join(a.out, "quality.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=2)
         write_reading_digest(data, os.path.join(a.out, "reading_digest.md"))
         print(json.dumps({
             "out": os.path.abspath(a.out), "pages": data["meta"]["pages"], "sections": len(data["sections"]),
             "blocks": len(data["blocks"]), "provenance": data["meta"]["provenance"],
-            "warnings": [w["code"] for w in data["quality"]["warnings"]], "elapsed_s": data["meta"]["elapsed_s"],
+            "warnings": [w["code"] for w in data["quality"]["warnings"]], "elapsed_s": elapsed_s,
         }, ensure_ascii=False, indent=2))
         return code
 

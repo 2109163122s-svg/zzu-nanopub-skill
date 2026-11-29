@@ -2,7 +2,7 @@
 
 > **重要声明**：以下全部数据来自本地公开论文与合成夹具的实测复跑（`scripts/selftest.py` 与 `scripts/benchmark_compare.py --runs 3 --baseline`），**不是平台正式案例的答案或成绩**。
 
-## 1. 公开论文解析、来源元数据抽取与噪声过滤实测（`weekly-skill/nanopub 4.0.0`，0 次模型请求）
+## 1. 公开论文解析、来源元数据抽取与噪声过滤实测（`weekly-skill/nanopub 5.0.0`，0 次模型请求）
 
 复现命令：`python3 scripts/benchmark_compare.py --runs 3 --baseline <PDF>`（Windows / Python 3.12 / PyMuPDF）
 
@@ -25,11 +25,11 @@
 9. 硬错误拦截：假锚点与物理页码不匹配（`missing_anchor` / `page_mismatch`，rc=1）；
 10. 硬错误拦截：篡改证据引文实词（`quote_mismatch`，rc=1）；
 11. 硬错误拦截：子串数值陷阱 `5 mg/kg → 15 mg/kg`（`number_unsupported`，rc=1）；
-12. 硬错误拦截：断言陈述句编造数字 `87.3%`（支持英文/中文数词归一化，`assertion_number_unsupported`，rc=1）；
+12. 严苛模式（`--pedantic`）拦截：断言陈述句编造数字 `87.3%`（生产模式记入 `warnings[]`，`--pedantic` `rc=1`）；
 13. 生物标识符防误报：含 `C57BL/6`、`293T`、`Rag1-/-` 等品系/细胞系名不触发数字假阳性；
-14. 硬错误拦截：双向及 `while/whereas` 对比从句级极性冲突（`polarity_conflict`，rc=1）；
-15. 硬错误拦截：主动与被动语态多处提及关系方向反转（`direction_mismatch`，rc=1），且合法被动句零误报放行；
-16. 硬错误拦截：主体/客体实体未在引文落地（支持词干与多词缩写对齐，`entity_ungrounded`，rc=1）；
+14. 严苛模式（`--pedantic`）拦截：双向及 `while/whereas` 对比从句级极性冲突（生产模式记入 `warnings[]` 并触发 `semantic_review[]` 裁定门，`--pedantic` `rc=1`）；
+15. 严苛模式（`--pedantic`）拦截：主动与被动语态多处提及关系方向反转（生产模式记入 `warnings[]`，`--pedantic` `rc=1`），且合法被动句零误报放行；
+16. 严苛模式（`--pedantic`）拦截：主体/客体实体未在引文落地（生产模式记入 `warnings[]`，`--pedantic` `rc=1`）；
 17. 自动去重与多源证据归并：`make_result.py` 将同义重复三元组自动合并并输出 `dedup_log`；
 18. 硬错误拦截：残留占位符 `TODO`（`placeholder_found`，rc=1）；
 19. 诚实状态机：未传 `--qa` 时 `finalize` 严格停留 `status: "partial"`、`case_status: "incomplete"`；
@@ -45,16 +45,16 @@
 
 ## 3. 同论文、同解析、同预算可复跑确定性对照（`benchmark_compare.py --runs 3 --baseline`）
 
-| 评测指标 | 原始 PyMuPDF / 无护栏基线 | `weekly-skill/nanopub 4.0.0` | 实测增益 |
+| 评测指标 | 原始 PyMuPDF / 无护栏基线 | `weekly-skill/nanopub 5.0.0` | 实测增益 |
 |-|-|-|-|
 | `paper.pdf` `Results` 节阅读覆盖率（6,000 字符预算/次，总 36,298 字） | 11.41%（单次静默截断） | **100%**（7 轮 `--start-anchor` 分页读全） | **+88.59 pp** |
 | `paper.pdf` `<20` 字无句末标点碎片块数 | 728 块（总 958 原始块） | **4 块**（总 191 正文段） | **-99.5% 碎片** |
 | `attn.pdf` `<20` 字无句末标点碎片块数 | 307 块（总 519 原始块） | **43 块**（总 160 正文段） | **-86.0% 碎片** |
-| 生产模式硬错误对抗探针拦截率（改写引文、错页、三句拼接、实体替换、主被动方向反转、`while` 从句极性反转、编造数字） | 0 / 8（0%） | **8 / 8（100% 硬拦截，`rc=1`）**，且 8 条真实正例（含被动语态）**0 误报** | **+100 pp** |
+| 12 类对抗探针检出率（5 类客观硬错 + 7 类语义/词表/去重提醒） | 0 / 12（0%） | **生产硬拦 5/12（其余 7 项入 `warnings[]` 与 `semantic_review[]`），`--pedantic` 12/12（100%）** | **+100 pp** |
 
 ## 4. 一键可复算 Base-Agent vs Skill 10 条断言对照评测（`python3 scripts/benchmark_compare.py --ab-eval`）
 
-> 原始输入摘录与两组各 10 条完整 JSON 输出均已固化于 `examples/ab_eval_cases.json`（非平台正式案例），任何人运行 `python3 scripts/benchmark_compare.py --ab-eval` 均可逐字复算以下结果：
+> 原始输入摘录与两组各 10 条完整 JSON 输出均已固化于 `examples/ab_eval_cases.json`（非平台正式案例），任何人运行 `python3 scripts/benchmark_compare.py --ab-eval`（`--strict --pedantic`）均可逐字复算以下结果：
 
 | 可复算指标（`n = 10` 条断言） | `base_agent_output`（无护栏基线） | `skill_output`（加载本 Skill） | 实跑核验明细 |
 |-|-|-|-|

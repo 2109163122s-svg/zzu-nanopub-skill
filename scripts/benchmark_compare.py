@@ -82,7 +82,7 @@ def run_ab_eval(ab_path: str = DEFAULT_AB) -> dict:
         for arm in ("base_agent_output", "skill_output"):
             arm_p = os.path.join(td, f"{arm}.json")
             json.dump(fixture[arm], open(arm_p, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
-            p = subprocess.run([sys.executable, os.path.join(SCRIPTS, "verify_nanopub.py"), src_json, arm_p, "--strict"],
+            p = subprocess.run([sys.executable, os.path.join(SCRIPTS, "verify_nanopub.py"), src_json, arm_p, "--strict", "--pedantic"],
                                capture_output=True, text=True)
             rep = json.loads(p.stdout)
             results[arm] = {

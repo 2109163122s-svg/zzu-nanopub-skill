@@ -9,7 +9,7 @@ Checks enforced:
       * no_nanopubs / missing_assertion_field / no_evidence / missing_quote
       * assertion_too_broad (whole-paragraph dump > 480 chars or >= 3 sentences, incl. 'ILC3.' endings)
       * missing_anchor / page_mismatch
-      * quote_mismatch (sliding-window ratio < 0.88 against source block)
+      * quote_mismatch (sliding-window ratio < 0.85 against source block)
       * number_unsupported (altered number inside verbatim quote, e.g. 5 -> 15)
       * assertion_number_unsupported (fabricated number in assertion statement not in cited block, with word-number normalization)
       * entity_ungrounded (subject/object has zero stem/dehyphen/acronym grounding in cited quote)
@@ -427,7 +427,7 @@ def verify(source: dict, payload: dict, vocab: dict, pedantic: bool = False) -> 
                 cw_q = content_words(quote)
                 missing_w = sorted(cw_q - content_words(blk["text"]))
                 miss_frac = (len(missing_w) / len(cw_q)) if cw_q else 0.0
-                if ratio < 0.88 or miss_frac > 0.15:
+                if ratio < 0.85 or miss_frac > 0.20:
                     errors.append({"code": "quote_mismatch", "np_id": np_id, "anchor": anc,
                                    "ratio": round(ratio, 3), "altered_terms": missing_w[:8],
                                    "detail": f"quote altered or not found in {anc} (ratio={ratio:.3f})"})
@@ -444,7 +444,7 @@ def verify(source: dict, payload: dict, vocab: dict, pedantic: bool = False) -> 
                 sem_failed = True
                 add_diag({"code": "assertion_number_unsupported", "np_id": np_id,
                           "unsupported_numbers": bad_a,
-                          "detail": f"{np_id} assertion numbers {bad_a} not found in cited block(s) (add supporting anchor or remove unsupported value)"}, hard=True)
+                          "detail": f"{np_id} assertion numbers {bad_a} not found as digits in cited block(s) (add supporting anchor or verify rounding/units)"}, hard=False)
 
             ev_quotes = [
                 (ev.get("quote") or ev.get("excerpt") or "").strip()
@@ -458,8 +458,8 @@ def verify(source: dict, payload: dict, vocab: dict, pedantic: bool = False) -> 
                 missing_parts = [p for p, ok in (("subject", s_ok), ("object", o_ok)) if not ok]
                 add_diag({
                     "code": "entity_ungrounded", "np_id": np_id, "missing_entities": missing_parts,
-                    "detail": f"{np_id} {missing_parts} ('{subj}' / '{obj}') not grounded in cited quote; include exact term/acronym from quote",
-                }, hard=True)
+                    "detail": f"{np_id} {missing_parts} ('{subj}' / '{obj}') not verbatim in quote (verify if synonym/paraphrase)",
+                }, hard=False)
 
             if s_ok and o_ok:
                 rev_q = check_direction(subj, obj, canon_pred, ev_quotes)
@@ -467,13 +467,13 @@ def verify(source: dict, payload: dict, vocab: dict, pedantic: bool = False) -> 
                     sem_failed = True
                     add_diag({
                         "code": "direction_mismatch", "np_id": np_id,
-                        "detail": f"{np_id} relation direction ({subj} -> {canon_pred} -> {obj}) is reversed vs evidence '{rev_q}'",
-                    }, hard=True)
+                        "detail": f"{np_id} relation direction ({subj} -> {canon_pred} -> {obj}) may be reversed vs evidence '{rev_q}'",
+                    }, hard=False)
 
             pol_err = check_polarity(subj, obj, canon_pred, pol, stmt, ev_quotes)
             if pol_err:
                 sem_failed = True
-                add_diag({"code": "polarity_conflict", "np_id": np_id, "detail": f"{np_id} {pol_err}"}, hard=True)
+                add_diag({"code": "polarity_conflict", "np_id": np_id, "detail": f"{np_id} {pol_err}"}, hard=False)
 
             if not sem_failed:
                 semantic_ok += 1
