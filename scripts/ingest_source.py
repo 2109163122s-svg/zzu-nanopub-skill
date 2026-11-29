@@ -316,8 +316,8 @@ def extract_provenance_meta(path: str, pdf_meta: dict, blocks: list[dict], raw_f
 
     title = (pdf_meta.get("title") or "").strip()
     if not title or len(title) < 4 or re.match(r"^(?:untitled|microsoft|arxiv|document\d*)", title, re.I):
-        # Prefer genuine heading on page 1; never fabricate title from a body sentence (>120 chars or sentence-ending punctuation)
-        p1_h = next((b["text"] for b in blocks if b["type"] == "heading"
+        # Prefer genuine heading on page 1 ONLY; never jump to page 13 figure headers when page 1 is image-only
+        p1_h = next((b["text"] for b in blocks if b["page"] == 1 and b["type"] == "heading"
                      and 4 <= len(b["text"]) <= 180 and not HEADING_RE.match(b["text"])
                      and b["text"].lower() not in KNOWN_HEADINGS), None)
         p1_top = next((b["text"] for b in blocks[:4] if b["page"] == 1 and b["type"] in ("heading", "paragraph")
@@ -379,7 +379,14 @@ def extract_pdf(path: str, out_dir: str, ocr_mode: str = "auto", lang: str = "en
             fitz = None
     warnings, pdf_meta = [], {}
     if fitz is not None:
-        doc = fitz.open(path)
+        try:
+            fitz.TOOLS.mupdf_display_errors(False)
+        except Exception:
+            pass
+        try:
+            doc = fitz.open(path)
+        except Exception as e:
+            return {"fatal": "corrupt_pdf", "message": f"Failed to open PDF: {e}"}, 2
         if doc.needs_pass and not doc.authenticate(""):
             doc.close()
             return {"fatal": "encrypted", "message": "PDF requires a password"}, 2
@@ -459,7 +466,10 @@ def extract_pdf(path: str, out_dir: str, ocr_mode: str = "auto", lang: str = "en
         except Exception:
             pass
         if pypdf_mod is not None:
-            reader = pypdf_mod.PdfReader(path)
+            try:
+                reader = pypdf_mod.PdfReader(path)
+            except Exception as e:
+                return {"fatal": "corrupt_pdf", "message": f"Failed to open PDF: {e}"}, 2
             if reader.is_encrypted and not reader.decrypt(""):
                 return {"fatal": "encrypted", "message": "PDF requires a password"}, 2
             pages_lines, sizes, page_q = [], [], []
@@ -615,7 +625,10 @@ def extract_pdf(path: str, out_dir: str, ocr_mode: str = "auto", lang: str = "en
         if auto_ref_idx is not None and bi == auto_ref_idx:
             in_refs = True
         in_fig = any(y0 <= b["y1"] <= y1 for (y0, y1) in fig_y_bands.get(b["page"], []))
+        is_viz_or_math = bool(re.match(r"^(?:Input-Input\s+Layer\d+|Layer\s*\d+|[\d\.\s·×\*\{\}\^eE+\-]+)$", t, re.I) or "10^{" in t)
         if low in BANNER_WORDS or t.lower().startswith("doi:") or (len(t) <= 60 and URL_HEADER_RE.match(t)):
+            typ = "figure_label"
+        elif is_viz_or_math:
             typ = "figure_label"
         elif low in KNOWN_HEADINGS or b["_is_head"] or (in_refs and t.isupper() and 2 <= len(t.split()) <= 5 and b["size"] >= body_size + 0.5):
             typ = "heading"
@@ -704,8 +717,30 @@ def extract_pdf(path: str, out_dir: str, ocr_mode: str = "auto", lang: str = "en
 
 
 def extract_text_or_md(path: str):
-    raw = open(path, encoding="utf-8", errors="replace").read()
     ext = os.path.splitext(path)[1].lower()
+    if ext == ".docx":
+        import zipfile
+        import xml.etree.ElementTree as ET
+        try:
+            with zipfile.ZipFile(path) as zf:
+                xml_bytes = zf.read("word/document.xml")
+            root = ET.fromstring(xml_bytes)
+            ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+            paras = []
+            for p in root.findall(".//w:p", ns):
+                txt = "".join(t.text or "" for t in p.findall(".//w:t", ns)).strip()
+                if txt:
+                    pstyle = p.find("./w:pPr/w:pStyle", ns)
+                    sval = (pstyle.attrib.get(f"{{{ns['w']}}}val", "") if pstyle is not None else "").lower()
+                    if "heading" in sval or "title" in sval:
+                        paras.append(f"# {txt}")
+                    else:
+                        paras.append(txt)
+            raw = "\n\n".join(paras)
+        except Exception as e:
+            return {"fatal": "docx_error", "message": str(e)}, 2
+    else:
+        raw = open(path, encoding="utf-8", errors="replace").read()
     if ext in (".html", ".htm"):
         raw = re.sub(r"<script[\s\S]*?</script>|<style[\s\S]*?</style>", " ", raw, flags=re.I)
         raw = re.sub(r"</?(?:h[1-6]|p|div|li|tr|br)[^>]*>", "\n\n", raw, flags=re.I)
@@ -814,6 +849,83 @@ def write_reading_digest(data: dict, out_path: str):
         f.write("\n".join(lines) + "\n")
 
 
+def write_candidates_md(data: dict, out_path: str, limit: int = 120, scaffold_path: str | None = None) -> int:
+    """Emit sentence-level verbatim candidate claims with exact anchor/page/section/numbers and optional JSON scaffold."""
+    lines = [
+        "# Sentence-Level Candidate Claims (`CAND0001..`)",
+        "",
+        "> Each candidate below preserves the exact `[pN-bM]` anchor, page, section, and verbatim sentence from `source.json`.",
+        "",
+    ]
+    cands = []
+    for b in data.get("blocks", []):
+        if b["type"] not in ("paragraph", "caption"):
+            continue
+        sec_low = (b.get("section") or "").lower()
+        if any(x in sec_low for x in ("reference", "acknowledg", "author contribution", "competing")):
+            continue
+        cleaned = re.sub(
+            r"\b(?:Fig|Figs|Figure|Tab|Table|Eq|Ref|Sec|No|Vol|pp|et al|vs|e\.g|i\.e|ca|approx|Dr|Prof)\.\s*\d*",
+            lambda m: m.group(0).replace(".", "\x00"), b["text"], flags=re.I,
+        )
+        cleaned = re.sub(r"(\d)\.(\d)", "\\1\x01\\2", cleaned)
+        raw_sents = re.split(r"(?<=[。！？!?])\s*|(?<=\.)\s+(?=[A-Z0-9\u4e00-\u9fff\"'(])", cleaned)
+        for rs in raw_sents:
+            sent = rs.replace("\x00", ".").replace("\x01", ".").strip()
+            min_len = 12 if re.search(r"[\u4e00-\u9fff]", sent) else 28
+            if len(sent) < min_len or len(sent) > 520:
+                continue
+            hits = len(CLAIM_CUE_RE.findall(sent))
+            nums = re.findall(r"[-+]?\d+(?:\.\d+)?%?", sent)
+            if hits > 0 or nums or any(x in sec_low for x in ("abstract", "result", "conclusion")):
+                bonus = 3 if any(x in sec_low for x in ("abstract", "result", "conclusion")) else 0
+                cands.append((hits + min(2, len(nums)) + bonus, b["page"], int(b["anchor"].split("-b")[-1]), b["anchor"], b.get("section") or "Front", nums[:6], sent))
+    cands.sort(key=lambda x: (-x[0], x[1], x[2]))
+    # Section-balanced quota so Abstract/Discussion/Conclusion/Methods are represented alongside Results
+    by_sec: dict[str, list] = {}
+    for c in cands:
+        by_sec.setdefault(c[4], []).append(c)
+    picked, seen_s = [], set()
+    # First pass: up to 12 top-scoring candidates per section
+    for sec_list in by_sec.values():
+        for c in sec_list[:12]:
+            key = (c[3], c[6])
+            if key not in seen_s and len(picked) < limit:
+                picked.append(c)
+                seen_s.add(key)
+    # Second pass: fill remaining quota up to limit by global score
+    for c in cands:
+        if len(picked) >= limit:
+            break
+        key = (c[3], c[6])
+        if key not in seen_s:
+            picked.append(c)
+            seen_s.add(key)
+    chosen = sorted(picked, key=lambda x: (x[1], x[2]))
+    for idx, (_, pg, _, anc, sec, nums, sent) in enumerate(chosen, 1):
+        num_str = f" | nums={','.join(nums)}" if nums else ""
+        lines.append(f"- **CAND{idx:04d}** `{anc}` (p.{pg}, {sec}{num_str}): {sent}")
+    with open(out_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    if scaffold_path:
+        scaffold_items = []
+        for idx, (_, pg, _, anc, sec, nums, sent) in enumerate(chosen[:40], 1):
+            low_s = sent.lower()
+            ev_t = (
+                "negative_or_null_observation"
+                if re.search(r"\b(?:not|no|never|without|fail(?:s|ed)?\s+to|unaffected|unchanged)\b", low_s)
+                else ("quantitative_measurement" if nums else "direct_evidence")
+            )
+            scaffold_items.append({
+                "np_id": f"NP{idx:03d}",
+                "section": sec,
+                "evidence": [{"anchor": anc, "page": pg, "evidence_type": ev_t, "quote": sent}],
+            })
+        json.dump({"provenance": data["meta"].get("provenance"), "candidates": scaffold_items},
+                  open(scaffold_path, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+    return len(chosen)
+
+
 def cmd_inspect(input_dir: str, out_path: str | None):
     INSTRUCTION_NAMES = {"case.json", "task.md", "instruction.md", "target-fields.json", "claims-to-verify.json", "config.json"}
     info = {
@@ -835,16 +947,25 @@ def cmd_inspect(input_dir: str, out_path: str | None):
                     info["instruction_files"].append(entry)
                 else:
                     info["material_files"].append(entry)
-        # Prefer PDF > MD > HTML > TXT > JSON among material_files
-        prio = {".pdf": 0, ".md": 1, ".html": 2, ".htm": 2, ".txt": 3, ".json": 4}
+        # Prefer PDF > DOCX > MD > HTML > TXT > JSON among material_files
+        prio = {".pdf": 0, ".docx": 1, ".md": 2, ".html": 3, ".htm": 3, ".txt": 4, ".json": 5}
         if info["material_files"]:
             best = sorted(info["material_files"], key=lambda x: (prio.get(os.path.splitext(x["path"])[1].lower(), 9), -x["bytes"]))[0]
             info["recommended_material"] = best["path"]
         cp = os.path.join(input_dir, "case.json")
-        if os.path.exists(cp):
+        if not os.path.exists(cp):
+            cp = next((f["path"] for f in info["instruction_files"] if os.path.basename(f["path"]).lower() == "case.json"), "")
+        if cp and os.path.exists(cp):
             try:
                 c = json.load(open(cp, encoding="utf-8"))
                 info["case"] = c
+                if c.get("coverage"):
+                    info["coverage"] = c["coverage"]
+                explicit_src = c.get("input_file") or (c.get("source", {}).get("file") if isinstance(c.get("source"), dict) else None)
+                if isinstance(explicit_src, str) and explicit_src.strip():
+                    cand_p = explicit_src if os.path.isabs(explicit_src) else os.path.join(input_dir, os.path.basename(explicit_src))
+                    if os.path.exists(cand_p):
+                        info["recommended_material"] = cand_p
                 oc = c.get("output_contract")
                 if isinstance(oc, dict):
                     info["contract_keys"] = list((oc.get("properties") or oc.get("fields") or oc).keys())
@@ -1028,9 +1149,13 @@ def main(argv=None):
                    "counts": dict(Counter(b["type"] for b in data["blocks"]))},
                   open(os.path.join(a.out, "quality.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=2)
         write_reading_digest(data, os.path.join(a.out, "reading_digest.md"))
+        n_cands = write_candidates_md(
+            data, os.path.join(a.out, "candidates.md"),
+            scaffold_path=os.path.join(a.out, "candidates_scaffold.json"),
+        )
         print(json.dumps({
             "out": os.path.abspath(a.out), "pages": data["meta"]["pages"], "sections": len(data["sections"]),
-            "blocks": len(data["blocks"]), "provenance": data["meta"]["provenance"],
+            "blocks": len(data["blocks"]), "candidates": n_cands, "provenance": data["meta"]["provenance"],
             "warnings": [w["code"] for w in data["quality"]["warnings"]], "elapsed_s": elapsed_s,
         }, ensure_ascii=False, indent=2))
         return code

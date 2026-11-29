@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-selftest.py - 28-suite automated regression & adversarial verification test for
-weekly-skill (Nanopublication v4.1.0).
+selftest.py - 38-suite automated regression & adversarial verification test for
+weekly-skill (Nanopublication 5.0.0).
 
 Verifies:
   1. Markdown, HTML, JSON, and plain TXT (no '#') parsing + reading_digest.md generation
@@ -120,6 +120,7 @@ def make_valid_nanopubs(src: dict) -> dict:
 
 def main():
     with tempfile.TemporaryDirectory() as td:
+        pdf_dir = None
         # 1 & 4. Markdown, HTML, TXT parsing + inspect + reading_digest.md
         md_path = os.path.join(td, "paper.md")
         open(md_path, "w", encoding="utf-8").write(
@@ -454,7 +455,103 @@ def main():
         val_ghost = json.loads(run([sys.executable, os.path.join(SCRIPTS, "make_result.py"), "validate", "--case", case_p, "--result", ghost_p], expect_rc=1))
         assert val_ghost["valid"] is False, val_ghost
 
-    print("ALL 32 NANOPUBLICATION REGRESSION & ADVERSARIAL SUITES PASSED!")
+        # 33. .docx stdlib parsing + sentence-level candidates.md generation + case.json coverage inspection
+        import zipfile
+        docx_dir = os.path.join(td, "docx_in")
+        os.makedirs(docx_dir, exist_ok=True)
+        docx_p = os.path.join(docx_dir, "study.docx")
+        doc_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>'
+            '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Results</w:t></w:r></w:p>'
+            '<w:p><w:r><w:t>Perovskite passivation reduces defect density by 63.4% and increases PCE to 24.8%.</w:t></w:r></w:p>'
+            '</w:body></w:document>'
+        )
+        with zipfile.ZipFile(docx_p, "w") as zf:
+            zf.writestr("word/document.xml", doc_xml)
+        json.dump({"case_id": "docx-01", "input_file": "study.docx", "coverage": {"scope": "Results"}},
+                  open(os.path.join(docx_dir, "case.json"), "w", encoding="utf-8"))
+        docx_brief = json.loads(run([sys.executable, os.path.join(SCRIPTS, "ingest_source.py"), "inspect", "--input-dir", docx_dir]))
+        assert docx_brief["recommended_material"].endswith("study.docx") and docx_brief["coverage"]["scope"] == "Results", docx_brief
+        docx_out = os.path.join(td, "docx_out")
+        run([sys.executable, os.path.join(SCRIPTS, "ingest_source.py"), "parse", docx_p, "--out", docx_out])
+        cands_md = open(os.path.join(docx_out, "candidates.md"), encoding="utf-8").read()
+        assert "CAND0001" in cands_md and "63.4%" in cands_md, cands_md
+
+        # 34. Chinese short scientific sentence captured in candidates.md + corrupt PDF returns rc=2 fatal:corrupt_pdf
+        zh_md = os.path.join(td, "zh_paper.md")
+        open(zh_md, "w", encoding="utf-8").write("# 测试论文\n\n## 结果\n\ncircKcnt2 显著抑制 ILC3 活化。\n")
+        zh_out = os.path.join(td, "zh_out")
+        run([sys.executable, os.path.join(SCRIPTS, "ingest_source.py"), "parse", zh_md, "--out", zh_out])
+        zh_cands = open(os.path.join(zh_out, "candidates.md"), encoding="utf-8").read()
+        assert "CAND0001" in zh_cands and "显著抑制" in zh_cands, zh_cands
+
+        corrupt_pdf = os.path.join(td, "corrupt.pdf")
+        open(corrupt_pdf, "wb").write(b"%PDF-1.4\nnot_a_valid_pdf_body_at_all")
+        corrupt_out = os.path.join(td, "corrupt_out")
+        corrupt_rep = json.loads(run([sys.executable, os.path.join(SCRIPTS, "ingest_source.py"), "parse", corrupt_pdf, "--out", corrupt_out], expect_rc=2))
+        assert corrupt_rep["fatal"] in ("corrupt_pdf", "no_backend"), corrupt_rep
+
+        # 35. candidates_scaffold.json pre-anchored JSON scaffold + multi-domain --ab-eval (14 skill nanopubs, 11 base errors)
+        scaf = json.load(open(os.path.join(docx_out, "candidates_scaffold.json"), encoding="utf-8"))
+        assert scaf["candidates"] and scaf["candidates"][0]["evidence"][0]["anchor"].startswith("p1-b"), scaf
+        ab2 = json.loads(run([sys.executable, os.path.join(SCRIPTS, "benchmark_compare.py"), "--ab-eval"]))
+        assert ab2["total_skill_nanopubs"] == 14 and ab2["total_skill_errors"] == 0 and ab2["total_base_errors_caught"] >= 11, ab2
+
+        # 36. assertions.jsonl export + bbox coordinate forwarding from PDF source.json
+        jsonl_lines = [json.loads(ln) for ln in open(os.path.join(td, "out_ok", "assertions.jsonl"), encoding="utf-8") if ln.strip()]
+        assert len(jsonl_lines) == len(res_data["nanopublications"]) and res_data["artifacts"]["assertions_jsonl"] == "assertions.jsonl"
+        if pdf_dir and os.path.exists(os.path.join(pdf_dir, "source.json")):
+            pdf_src_d = json.load(open(os.path.join(pdf_dir, "source.json"), encoding="utf-8"))
+            pdf_blk = next(b for b in pdf_src_d["blocks"] if b["type"] == "paragraph" and b.get("bbox"))
+            pdf_np = os.path.join(td, "pdf_np.json")
+            json.dump({"nanopubs": [{
+                "np_id": "NP_PDF1",
+                "assertion": {"statement": pdf_blk["text"][:160], "subject": "circKcnt2", "predicate": "inhibits", "object": "ILC3", "polarity": "positive", "conditions": "colitis"},
+                "evidence": [{"anchor": pdf_blk["anchor"], "page": pdf_blk["page"], "quote": pdf_blk["text"][:160]}],
+            }]}, open(pdf_np, "w", encoding="utf-8"))
+            pdf_qa = os.path.join(td, "pdf_qa.json")
+            run([sys.executable, os.path.join(SCRIPTS, "verify_nanopub.py"), os.path.join(pdf_dir, "source.json"), pdf_np, "--out", pdf_qa, "--strict"])
+            pdf_res_p = os.path.join(td, "out_pdf", "result.json")
+            run([sys.executable, os.path.join(SCRIPTS, "make_result.py"), "finalize",
+                 "--case", case_p, "--source", os.path.join(pdf_dir, "source.json"), "--nanopubs", pdf_np, "--qa", pdf_qa, "--out", pdf_res_p])
+            pdf_res = json.load(open(pdf_res_p, encoding="utf-8"))
+            assert isinstance(pdf_res["evidence"][0].get("bbox"), list) and len(pdf_res["evidence"][0]["bbox"]) == 4, pdf_res["evidence"][0]
+
+        # 37. Deadlock prevention: Chinese >=6-char basis accepted, dedup-merged np_id in semantic_review passes validate, and undeterminable empty-doc passes validate
+        sr_zh_p = os.path.join(td, "sr_zh.json")
+        json.dump([
+            {"np_id": "NP001", "code": "polarity_conflict", "decision": "accept", "basis": "原文第1页已核实"},
+            {"np_id": "NP001", "code": "entity_ungrounded", "decision": "accept", "basis": "原文第1页已核实"},
+            {"np_id": "NP001", "code": "assertion_number_unsupported", "decision": "accept", "basis": "原文第1页已核实"},
+        ], open(sr_zh_p, "w", encoding="utf-8"))
+        res_zh_p = os.path.join(td, "out_zh_sr", "result.json")
+        run([sys.executable, os.path.join(SCRIPTS, "make_result.py"), "finalize",
+             "--case", case_p, "--source", src_json, "--nanopubs", pol_warn_p, "--qa", qa_warn_p, "--semantic-review", sr_zh_p, "--out", res_zh_p])
+        assert json.load(open(res_zh_p, encoding="utf-8"))["status"] == "success"
+
+        undet_np = os.path.join(td, "undet_np.json")
+        json.dump({"nanopubs": []}, open(undet_np, "w", encoding="utf-8"))
+        undet_ans = os.path.join(td, "undet_ans.json")
+        json.dump({"status": "undeterminable", "status_reason": "scanned PDF without text layer"}, open(undet_ans, "w", encoding="utf-8"))
+        res_undet = os.path.join(td, "out_undet", "result.json")
+        run([sys.executable, os.path.join(SCRIPTS, "make_result.py"), "finalize",
+             "--case", case_p, "--source", src_json, "--nanopubs", undet_np, "--answers", undet_ans, "--out", res_undet])
+        undet_d = json.load(open(res_undet, encoding="utf-8"))
+        assert undet_d["status"] == "undeterminable" and undet_d["case_status"] == "blocked"
+        val_undet = json.loads(run([sys.executable, os.path.join(SCRIPTS, "make_result.py"), "validate", "--case", case_p, "--result", res_undet]))
+        assert val_undet["valid"] is True, val_undet
+
+        # 38. Encrypted/blocked one-liner finalize with inline JSON --answers and NO --source/--nanopubs
+        res_refused = os.path.join(td, "out_refused", "result.json")
+        run([sys.executable, os.path.join(SCRIPTS, "make_result.py"), "finalize",
+             "--case", case_p, "--answers", '{"status":"refused","status_reason":"encrypted PDF requires password"}', "--out", res_refused])
+        ref_d = json.load(open(res_refused, encoding="utf-8"))
+        assert ref_d["status"] == "refused" and ref_d["case_status"] == "blocked" and "encrypted" in ref_d["status_reason"], ref_d
+        val_ref = json.loads(run([sys.executable, os.path.join(SCRIPTS, "make_result.py"), "validate", "--case", case_p, "--result", res_refused]))
+        assert val_ref["valid"] is True, val_ref
+
+    print("ALL 38 NANOPUBLICATION REGRESSION & ADVERSARIAL SUITES PASSED!")
     return 0
 
 

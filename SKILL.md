@@ -5,9 +5,9 @@ description: Atomic Nanopublication decomposition, minimal verbatim evidence bin
 
 # 阅读14｜Nanopublication：原子断言拆解、最小证据绑定与四图结构化导出
 
-本 Skill 将科研论文（PDF / HTML / Markdown / TXT / JSON）转化为**可独立判真、证据逐字可回查、来源五元组完整、4-Graph 语义可机读**的 Nanopublication 产物集（`result.json`、`nanopubs.json`、`nanopubs.trig`、`nanopubs.nq`、`nanopubs.md`），并与基础 Agent 相比提供四项确定性工程能力：
+本 Skill 将科研论文（PDF / `.docx` / HTML / Markdown / TXT / JSON）转化为**可独立判真、证据逐字可回查、来源五元组（含 `bbox` 坐标）完整、4-Graph 语义可机读**的 Nanopublication 产物集（`result.json`、`nanopubs.json`、`nanopubs.trig`、`nanopubs.nq`、`assertions.jsonl`、`nanopubs.md`），并与基础 Agent 相比提供四项确定性工程能力：
 1. **原子粒度护栏**：拦截把整段摘要/结果直接塞进单个 `assertion`（`>480` 字或 `≥3` 句），确保每条 `NP001..NPnnn` 为单一主谓宾命题；
-2. **四级版面感知解析与分页续读**：`PyMuPDF → pypdf → pdftotext → 纯标准库 zlib 流` 自动降级，输出 `reading_digest.md` 导航摘要与 `truncated + next_anchor` 分页续读，彻底消除长章节静默截断；
+2. **四级版面感知解析与句级候选预抽**：`PyMuPDF → pypdf → pdftotext → 纯标准库 zlib 流` 自动降级（`.docx`/HTML/MD/TXT 零依赖直读），同步输出 `reading_digest.md`（章节地图）与 `candidates.md`（`CAND0001..` 句级原文候选，含精确锚点、页码与数字提示）及 `truncated + next_anchor` 分页续读；
 3. **两级确定性核验（守红线、不误杀）**：硬拦截假锚点、错页码、非逐字改写引文、引文数字篡改（豁免 `C57BL/6`、`293T` 等标识符）与占位符；对跨学科长尾谓词自动归一化至 `SIO_000001`（22 类 120+ 受控词表），对实体缩写、主被动方向、从句极性输出结构化提醒而不误杀合法跨学科表达；
 4. **运行时 `output_contract` 零空值映射与四图同构导出**：自动适配 `/input/case.json` 的任意契约键名，自动去重合并多处证据（`dedup_log`），同步生成同构的四命名图（`#Head` / `#assertion` / `#provenance` / `#pubinfo`）JSON-LD、W3C TriG 与 W3C N-Quads。
 
@@ -43,8 +43,8 @@ SKILL_DIR="/skills/weekly-skill"
 [ -f "$SKILL_DIR/scripts/ingest_source.py" ] || SKILL_DIR="$(cd "$(dirname "$(find /skills /app -maxdepth 4 -name 'ingest_source.py' 2>/dev/null | head -n 1)")/.." && pwd)"
 python3 "$SKILL_DIR/scripts/ingest_source.py" parse <RECOMMENDED_MATERIAL> --out /app/work/source
 ```
-- 产出 `/app/work/source/source.json`（含 `document_structure`、完整 `provenance`、`[pN-bM]` 区块锚点）、`quality.json` 与 `/app/work/source/reading_digest.md`。
-- 先阅读 `reading_digest.md`，快速掌握标题/作者/年份/DOI、章节页码与 Top 35 高信号候选块。
+- 产出 `/app/work/source/source.json`（含 `document_structure`、完整 `provenance`、`[pN-bM]` 区块锚点）、`quality.json`、`/app/work/source/reading_digest.md`、`/app/work/source/candidates.md` 与 `/app/work/source/candidates_scaffold.json`。
+- 先读 `reading_digest.md` 掌握元数据与章节页码，再读 `candidates.md`（按章节均衡配额预抽最多 120 条句级原文候选）或直接复用 `candidates_scaffold.json`（前 40 条高信号条目的预绑锚点 JSON 骨架）以零错字方式拆解断言；若 `case.json` 指定了 `coverage.scope`，严格按要求范围抽取。
 
 ### Step 3：按章节分页精读原文证据（预算 ≤ 8 次请求）
 使用 `section` / `search` / `get` 精读关键章节（Abstract / Results / Methods / Discussion）；**若返回 `"truncated": true`，必须传 `--start-anchor <next_anchor>` 续读至 `"truncated": false`**：
@@ -87,9 +87,10 @@ python3 "$SKILL_DIR/scripts/ingest_source.py" search /app/work/source/source.jso
   "conflicts": []
 }
 ```
-- **拆解密度与原子化准则**：
-  - **密度要求**：每个 Results / Findings 小节至少拆出 **≥ 1 条**断言，正文每 500 字至少 **≥ 1 条**；遇到包含并列机制、因果链或统计结果的复合句，必须拆为 **2–4 条**独立 `NP001..NPnnn`。
-  - **拆解示例**：原文 `"circKcnt2 recruits NuRD onto Batf promoter to inhibit Batf expression, which suppresses Il17a transcription (p < 0.01)."` → 拆为：① `circKcnt2 binds NuRD complex`（conditions: `Batf promoter`）；② `circKcnt2 inhibits Batf expression`（conditions: `via NuRD recruitment`）；③ `circKcnt2 decreases Il17a transcription`（conditions: `via Batf inhibition, p < 0.01`）。
+- **拆解密度与原子化准则（防复合句丢分 & 防条件遗漏）**：
+  - **密度要求**：每个 Results / Findings 小节至少拆出 **≥ 1 条**断言，正文每 500 字至少 **≥ 1 条**；遇到并列方法、多指标（如准确率 + F1 + 时延）、因果+结果、或比较+结论句，必须拆为 **2–4 条**独立 `NP001..NPnnn`（一条断言只承载一个可独立判真的指标或关系，禁止输出无关系的纯名词或价值判断）。
+  - **条件必须随子断言走**：把复合句拆成多条后，**每条子断言各自携带**自己的 `conditions`（样本量、剂量、模型、数据集、单位、对照基线），禁止只写在第一条里而让后续子断言裸奔。
+  - **拆解示例**：原文 `"circKcnt2 recruits NuRD onto Batf promoter to inhibit Batf expression, which suppresses Il17a transcription (p < 0.01)."` → 拆为：① `circKcnt2 binds NuRD complex`（conditions: `Batf promoter`）；② `circKcnt2 inhibits Batf expression`（conditions: `via NuRD recruitment onto Batf promoter`）；③ `circKcnt2 decreases Il17a transcription`（conditions: `via Batf inhibition, p < 0.01`）。
 - **常见受控 `predicate`**：`increases` / `decreases` / `activates` / `inhibits` / `upregulates` / `downregulates` / `binds` / `regulates` / `causes` / `required_for` / `expressed_in` / `correlates_with` / `fails_to_affect` / `outperforms` / `treats` / `measures`（完整 22 类 120+ 词表见 `references/controlled_vocabulary.json`）。
 - **若 `output_contract` 含特定问答或自定义键**，同步写入 `/app/work/answers.json`。
 
@@ -101,7 +102,7 @@ python3 "$SKILL_DIR/scripts/verify_nanopub.py" /app/work/source/source.json /app
   --out /app/work/qa_report.json --strict
 ```
 1. 若 `all_passed` 为 `false`，按 `errors[]` 修正锚点、页码、逐字引文或整段过宽问题并重跑至 `all_passed: true`。
-2. **若 `warnings[]` 含语义提醒**（`entity_ungrounded` / `direction_mismatch` / `polarity_conflict` / `assertion_number_unsupported`），必须回原文核对后在 `/app/work/semantic_review.json` 写明裁定记录（`decision` 可选 `accept` 保留、`fix` 修正或 `drop` 剔除被标红的错误断言，且 `basis` 须 ≥12 字；未裁定的语义提醒会使 `finalize` 保守停留在 `status: "partial"`）：
+2. **若 `warnings[]` 含语义提醒**（`entity_ungrounded` / `direction_mismatch` / `polarity_conflict` / `assertion_number_unsupported`），必须回原文核对后在 `/app/work/semantic_review.json` 写明裁定记录（`decision` 可选 `accept` 保留、`fix` 修正或 `drop` 剔除被标红的错误断言，且 `basis` 须写明具体依据，中文 ≥6 字 / 英文 ≥10 字；未裁定的语义提醒会使 `finalize` 保守停留在 `status: "partial"`）：
 ```json
 [{"np_id": "NP003", "code": "entity_ungrounded", "decision": "accept", "basis": "原文 p3-b4 使用缩写 ILC3，与主体含义一致"}]
 ```
@@ -129,7 +130,7 @@ python3 "$SKILL_DIR/scripts/make_result.py" validate \
 | 异常症状 | 识别信号 | 标准处置动作 | 结果状态声明 |
 |-|-|-|-|
 | **加密或权限受限 PDF** | `ingest_source.py parse` 退出码 `2`，`fatal: "encrypted"` | 不强行破解；调用 `make_result.py finalize --answers '{"status":"refused","status_reason":"encrypted PDF requires password"}'` | `status: "refused"`, `case_status: "blocked"` |
-| **扫描版 / 无文字层页面** | `quality.json` 含 `unreadable_page`，生成 `flagged_pages/page_N.png` | 有 `tesseract` 自动 OCR；否则跳过纯图页并在 `uncertainty[]` 注明页码，严禁盲猜补字 | `parse_status: "partial"`, 已核实部分正常导出 |
+| **扫描版 / 无文字层页面** | `quality.json` 含 `unreadable_page`，生成 `flagged_pages/page_N.png` | 有 `tesseract` 自动 OCR；若仅部分页缺字则跳过纯图页并记入 `uncertainty[]`；若**全篇 0 块（`rc=4`）**，勿跑 `verify_nanopub.py`，直接 `finalize --answers '{"status":"undeterminable","status_reason":"scanned PDF without text layer"}'` | `parse_status: "partial"` 或 `status: "undeterminable"` |
 | **证据跨图表（图片内数值）** | 正文仅提趋势，具体数字在图片中 | 仅抽取正文有文字支撑的定性断言，标 `evidence_type: "figure_or_table_observation"` + `confidence: "medium"` | 未文本化数值记入 `uncertainty[]` |
 | **断言找不到支撑或冲突** | `quote_mismatch` / `polarity_conflict` | 用 `search` 重查；无支撑则剔除，原文前后矛盾则保留双方锚点并写入 `conflicts[]` | 严禁删改引文硬凑通过 |
 | **预算逼近上限（>50 请求 / >720s）** | 轮次或耗时临近上限 | 立即停止扩展新章节，对已核实断言跑 `verify_nanopub.py` 与 `finalize` | 如实写清已覆盖章节范围 |
@@ -142,5 +143,8 @@ python3 "$SKILL_DIR/scripts/make_result.py" validate \
 - 方法原理与边界：`references/method.md`
 - 异常处置详情：`references/failure_modes.md`
 - 本地实测与可复算 A/B 基准：`references/benchmark_results.md`（运行 `python3 scripts/benchmark_compare.py --ab-eval`）
+- 多论文端到端实测与已知边界：`references/real_validation.md`
+- 真实双 Agent 公平 A/B 对照报告：`references/real_ab.md`
 - 20 条标准断言样例集：`examples/sample_20_assertions.json`
+- 完整 `result.json` 输出样例：`examples/result.example.json`
 - 最小调用示例：`examples/minimal_example.md`

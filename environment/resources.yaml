@@ -46,7 +46,7 @@ files:
     role: zero-null runtime contract mapper, 4-graph JSON-LD + W3C TriG + N-Quads + Markdown serializer & QA-bound result.json validator
   - path: ../scripts/selftest.py
     kind: test
-    role: 28-suite automated regression & adversarial Nanopublication verification suite
+    role: 38-suite automated regression & adversarial Nanopublication verification suite
   - path: ../scripts/benchmark_compare.py
     kind: benchmark
     role: local parsing, pagination-ablation, and reproducible Base-vs-Skill A/B benchmark (--ab-eval)
@@ -60,9 +60,15 @@ files:
     kind: doc
   - path: ../references/benchmark_results.md
     kind: benchmark
+  - path: ../references/real_validation.md
+    kind: benchmark
+  - path: ../references/real_ab.md
+    kind: benchmark
   - path: ../examples/minimal_example.md
     kind: example
   - path: ../examples/sample_20_assertions.json
     kind: example
   - path: ../examples/ab_eval_cases.json
     kind: benchmark_fixture
+  - path: ../examples/result.example.json
+    kind: example

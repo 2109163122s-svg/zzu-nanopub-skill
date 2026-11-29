@@ -36,6 +36,20 @@ def load_json(path: str):
         return json.load(f)
 
 
+def load_json_or_inline(val: str | None, default):
+    if not val:
+        return default
+    s = val.strip()
+    if s.startswith(("{", "[")):
+        try:
+            return json.loads(s)
+        except Exception:
+            pass
+    if os.path.exists(val):
+        return load_json(val)
+    return default
+
+
 def save_json(path: str, data):
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
@@ -253,8 +267,11 @@ def build_nanopub_graphs(payload: dict, source: dict, vocab: dict, case_id: str)
         for e in item["_evs"]:
             ec = dict(e)
             anc = ec.get("anchor")
-            if anc in src_by_anc and not ec.get("section"):
-                ec["section"] = src_by_anc[anc].get("section")
+            if anc in src_by_anc:
+                if not ec.get("section"):
+                    ec["section"] = src_by_anc[anc].get("section")
+                if ec.get("bbox") is None and src_by_anc[anc].get("bbox") is not None:
+                    ec["bbox"] = src_by_anc[anc]["bbox"]
             ev_t = ec.get("evidence_type") or "direct_evidence"
             ec["evidence_type"] = ev_t
             evtype_counts[ev_t] += 1
@@ -502,11 +519,13 @@ def cmd_init(case_path: str, out_path: str):
 
 def cmd_finalize(a):
     case = load_json(a.case)
-    source = load_json(a.source)
-    payload = load_json(a.nanopubs)
+    source = load_json(a.source) if a.source and os.path.exists(a.source) else {}
+    payload = load_json_or_inline(a.nanopubs, {"nanopubs": []})
     vocab = load_json(a.vocab) if a.vocab and os.path.exists(a.vocab) else {}
     qa = load_json(a.qa) if a.qa and os.path.exists(a.qa) else None
-    ans = load_json(a.answers) if a.answers and os.path.exists(a.answers) else {}
+    ans = load_json_or_inline(a.answers, {})
+    if not isinstance(ans, dict):
+        ans = {}
 
     prev = load_json(a.out) if os.path.exists(a.out) else base_skeleton(case)
     res = base_skeleton(case)
@@ -517,9 +536,14 @@ def cmd_finalize(a):
     os.makedirs(out_dir, exist_ok=True)
 
     # Load optional semantic_review[] before building graphs so decision=='drop' removes invalid assertions
-    sem_rev_path = getattr(a, "semantic_review", None) or os.path.join(os.path.dirname(os.path.abspath(a.nanopubs)), "semantic_review.json")
+    sem_rev_arg = getattr(a, "semantic_review", None)
+    nanopub_dir = os.path.dirname(os.path.abspath(a.nanopubs)) if (a.nanopubs and not a.nanopubs.strip().startswith(("{", "["))) else out_dir
+    sem_rev_path = sem_rev_arg or os.path.join(nanopub_dir, "semantic_review.json")
     sem_review = []
-    if sem_rev_path and os.path.exists(sem_rev_path):
+    if sem_rev_arg and sem_rev_arg.strip().startswith(("[", "{")):
+        sr_raw = load_json_or_inline(sem_rev_arg, [])
+        sem_review = sr_raw.get("semantic_review", sr_raw) if isinstance(sr_raw, dict) else (sr_raw if isinstance(sr_raw, list) else [])
+    elif sem_rev_path and os.path.exists(sem_rev_path):
         sr_raw = load_json(sem_rev_path)
         sem_review = sr_raw.get("semantic_review", sr_raw) if isinstance(sr_raw, dict) else (sr_raw if isinstance(sr_raw, list) else [])
     elif isinstance(ans, dict) and isinstance(ans.get("semantic_review"), list):
@@ -532,11 +556,16 @@ def cmd_finalize(a):
     qa_warn_pairs = {(w.get("code"), w.get("np_id")) for w in qa_warnings}
     qa_warn_ids = {w.get("np_id") for w in qa_warnings if w.get("np_id")}
 
+    def _valid_basis(b) -> bool:
+        s = str(b or "").strip()
+        min_l = 6 if re.search(r"[\u4e00-\u9fff]", s) else 10
+        return len(s) >= min_l
+
     valid_reviews = [
         r for r in sem_review
         if isinstance(r, dict)
         and r.get("decision") in ("accept", "fix", "drop")
-        and len(str(r.get("basis") or "").strip()) >= 12
+        and _valid_basis(r.get("basis"))
     ]
     drop_by_id = {}
     invalid_drops = []
@@ -570,6 +599,13 @@ def cmd_finalize(a):
         f.write(trig_text)
     with open(os.path.join(out_dir, "nanopubs.md"), "w", encoding="utf-8") as f:
         f.write(np_md)
+    with open(os.path.join(out_dir, "assertions.jsonl"), "w", encoding="utf-8") as f:
+        for g in np_doc["nanopubs"]:
+            f.write(json.dumps({
+                "np_id": g["np_id"], "uri": g["uri"],
+                "assertion": g["assertion"], "evidence": g["provenance"]["evidence"],
+                "provenance": g["provenance"]["source"],
+            }, ensure_ascii=False) + "\n")
     if qa:
         save_json(os.path.join(out_dir, "qa_report.json"), qa)
 
@@ -588,6 +624,7 @@ def cmd_finalize(a):
                 "source_sha256_16": prov_sha,
                 "page": e.get("page"),
                 "anchor": e.get("anchor"),
+                **({"bbox": e["bbox"]} if e.get("bbox") is not None else {}),
                 "section": e.get("section"),
                 "evidence_type": e.get("evidence_type"),
                 "quote": e.get("quote"),
@@ -778,6 +815,8 @@ def cmd_finalize(a):
     warn_codes = {w.get("code") for w in qa_warnings}
 
     def tri(codes: set[str]) -> str:
+        if np_doc["count"] == 0:
+            return "n/a"
         if not qa:
             return "fail"
         if err_codes & codes:
@@ -810,9 +849,9 @@ def cmd_finalize(a):
         {"check": "semantic_entity_direction_polarity", "status": tri({"entity_ungrounded", "direction_mismatch", "polarity_conflict"}),
          "detail": (f"semantic_pass_rate={qa['metrics'].get('semantic_pass_rate', 0.0) if qa else 0.0}; "
                     f"{len(sem_warns)} advisory item(s), {len(unadjudicated)} unadjudicated")},
-        {"check": "controlled_vocabulary_mapped", "status": ("n/a" if (np_doc["count"] == 0 and dropped_log) else ("fail" if np_doc["count"] == 0 else tri({"uncontrolled_predicate"}))),
+        {"check": "controlled_vocabulary_mapped", "status": ("n/a" if np_doc["count"] == 0 else tri({"uncontrolled_predicate"})),
          "detail": f"vocab_mapped_rate={qa['metrics'].get('vocab_mapped_rate', 0.0) if qa else 0.0}; long-tail predicates normalized to SIO_000001"},
-        {"check": "dedup_and_provenance_five_tuple", "status": ("n/a" if (np_doc["count"] == 0 and dropped_log) else ("pass" if five_tuple_ok else "fail")),
+        {"check": "dedup_and_provenance_five_tuple", "status": ("n/a" if np_doc["count"] == 0 else ("pass" if five_tuple_ok else "fail")),
          "detail": f"5-tuple (source_file+sha256+page+anchor+quote) complete={five_tuple_ok}; {len(np_doc['dedup_log'])} duplicate(s) merged"},
         {"check": "uncertainty_honestly_declared", "status": "pass" if unc_synced else "warn",
          "detail": f"not_reported={len(res['not_reported'])}, uncertainty={len(res['uncertainty'])}, conflicts={len(res['conflicts'])}"},
@@ -820,7 +859,7 @@ def cmd_finalize(a):
     has_fail = any(c["status"] == "fail" for c in checks)
     has_warn = any(c["status"] == "warn" for c in checks)
     res["verification"] = {
-        "overall": "fail" if has_fail else ("pass_with_warnings" if has_warn else "pass"),
+        "overall": ("incomplete" if np_doc["count"] == 0 else ("fail" if has_fail else ("pass_with_warnings" if has_warn else "pass"))),
         "checks": checks,
     }
 
@@ -829,6 +868,7 @@ def cmd_finalize(a):
         "nanopubs_trig": "nanopubs.trig",
         "nanopubs_nq": "nanopubs.nq",
         "nanopubs_md": "nanopubs.md",
+        "assertions_jsonl": "assertions.jsonl",
         **({"qa_report_json": "qa_report.json"} if qa else {}),
     }
     res["change_log"].append({
@@ -862,6 +902,9 @@ def cmd_validate(case_path: str, result_path: str):
         errors.append("TODO/TBD/PLACEHOLDER found in result.json")
     known_ids = {n.get("np_id") for n in (res.get("nanopublications") or []) if isinstance(n, dict)}
     known_ids.update(d.get("np_id") for d in (res.get("dropped_log") or []) if isinstance(d, dict))
+    known_ids.update(d.get("merged_from") for d in (res.get("dedup_log") or []) if isinstance(d, dict))
+    if isinstance(res.get("provenance_and_changes"), dict):
+        known_ids.update(d.get("merged_from") for d in (res["provenance_and_changes"].get("dedup_log") or []) if isinstance(d, dict))
     for r in (res.get("semantic_review") or []):
         if isinstance(r, dict) and r.get("np_id") and known_ids and r["np_id"] not in known_ids:
             errors.append(f"semantic_review references unknown np_id '{r['np_id']}'")
@@ -874,8 +917,8 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     pi = sub.add_parser("init"); pi.add_argument("--case", required=True); pi.add_argument("--out", required=True)
     pf = sub.add_parser("finalize")
-    pf.add_argument("--case", required=True); pf.add_argument("--source", required=True)
-    pf.add_argument("--nanopubs", required=True); pf.add_argument("--out", required=True)
+    pf.add_argument("--case", required=True); pf.add_argument("--source", default=None)
+    pf.add_argument("--nanopubs", default=None); pf.add_argument("--out", required=True)
     pf.add_argument("--vocab", default=DEFAULT_VOCAB); pf.add_argument("--qa", default=None)
     pf.add_argument("--answers", default=None); pf.add_argument("--semantic-review", default=None)
     pf.add_argument("--out-dir", default=None)

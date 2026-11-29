@@ -39,7 +39,7 @@ from collections import Counter
 
 DEFAULT_VOCAB = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "references", "controlled_vocabulary.json")
 PLACEHOLDER_RE = re.compile(r"\b(TODO|TBD|FIXME|PLACEHOLDER|INSERT_HERE)\b", re.I)
-NUM_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_.])[-+]?\d+(?:,\d{3})*(?:\.\d+)?(?:[eE][-+]?\d+)?%?(?![\d.])")
+NUM_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_.])[-+]?\d+(?:,\d{3})*(?:\.\d+)?(?:[eE][-+]?\d+)?%?(?!(?:\d|\.\d))")
 REF_LABEL_NUM_RE = re.compile(r"\b(?:Fig(?:ure)?s?\.?|Tables?|Tab\.?|Sections?|Sec\.?|p\.?|pp\.?|图|表|第)\s*\d+", re.I)
 BIO_ID_RE = re.compile(
     r"\b[A-Za-z][A-Za-z0-9\-]*/\d+[A-Za-z0-9\-]*\b|"

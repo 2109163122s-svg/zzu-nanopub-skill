@@ -4,16 +4,16 @@
 
 ## 1. 公开论文解析、来源元数据抽取与噪声过滤实测（`weekly-skill/nanopub 5.0.0`，0 次模型请求）
 
-复现命令：`python3 scripts/benchmark_compare.py --runs 3 --baseline <PDF>`（Windows / Python 3.12 / PyMuPDF）
+复现命令：`python3 scripts/benchmark_compare.py --runs 3 --baseline <PDF>`（Windows / Python 3.12 / **PyMuPDF `2.0`（内置 MuPDF `1.28.5`）**；不同小版本底层块切分略有差异属正常现象）
 
 | 样本 | 来源 / 版本 / SHA256 前 8 位 | 页数 | 解析耗时 `median (min–max, n=3)` | 章节数 | 来源元数据（Title / Authors / Year / DOI） | 干净正文段 / 残余 `<20` 字无标点段 | 过滤图内标签 | 告警 |
 |-|-|-|-|-|-|-|-|-|
-| `NatCommun 2020 circKcnt2` | Nature Communications 2020 (`s41467-020-16952-x`), `sha256:ce4bab9f` | 14 | **1.440 s** (`1.433–1.447 s`) | **9** | 标题完整 + **9 位作者全提取** + `2020 (doi_pattern)` + `10.1038/s41467-020-17944-5` | **191 / 4** | **412** | 无 (`[]`) |
-| `Attention Is All You Need` | arXiv `1706.03762` (15p 版，首页纯图), `sha256:7e7171bc` | 15 | **1.388 s** (`1.379–1.465 s`) | **24** | `title/authors/year/doi: null`（诚实列入 `not_reported_fields`，禁用文件名与 PDF 编译日期 `2024` 冒充发表年份） | **160 / 43** | **89** | `unreadable_page` |
+| `NatCommun 2020 circKcnt2` | Nature Communications 2020 (`s41467-020-16952-x`), `sha256:ce4bab9f` | 14 | **1.464 s** (`1.409–1.655 s`) | **9** | 标题完整 + **9 位作者全提取** + `2020 (doi_pattern)` + `10.1038/s41467-020-17944-5` | **190 / 4** | **418** | 无 (`[]`) |
+| `Attention Is All You Need` | arXiv `1706.03762` (15p 版，首页纯图), `sha256:7e7171bc` | 15 | **1.421 s** (`1.397–1.480 s`) | **23** | `title/authors/year/doi: null`（诚实列入 `not_reported_fields`，禁用文件名与 PDF 编译日期 `2024` 冒充发表年份） | **151 / 39** | **99** | `unreadable_page` |
 
-## 2. 28 项回归与对抗核验测试（`scripts/selftest.py`）
+## 2. 38 项回归与对抗核验测试（`scripts/selftest.py`）
 
-运行 `python3 scripts/selftest.py`（零二进制依赖），**28/28 项全通过**：
+运行 `python3 scripts/selftest.py`（零二进制依赖），**38/38 项全通过**：
 1. Markdown、HTML、JSON 与纯文本 `.txt`（无 `#` 号）多格式解析 + `reading_digest.md` 阅读摘要生成；
 2. 12 pt 窄栏缝双栏 PDF 解析、首字下沉回收与图注净化；
 3. `ingest_source.py section` 分页续读与 `search` 命中词居中片段（±180 字）；
@@ -47,14 +47,17 @@
 
 | 评测指标 | 原始 PyMuPDF / 无护栏基线 | `weekly-skill/nanopub 5.0.0` | 实测增益 |
 |-|-|-|-|
-| `paper.pdf` `Results` 节阅读覆盖率（6,000 字符预算/次，总 36,298 字） | 11.41%（单次静默截断） | **100%**（7 轮 `--start-anchor` 分页读全） | **+88.59 pp** |
-| `paper.pdf` `<20` 字无句末标点碎片块数 | 728 块（总 958 原始块） | **4 块**（总 191 正文段） | **-99.5% 碎片** |
-| `attn.pdf` `<20` 字无句末标点碎片块数 | 307 块（总 519 原始块） | **43 块**（总 160 正文段） | **-86.0% 碎片** |
+| `paper.pdf` `Results` 节阅读覆盖率（6,000 字符预算/次，总 36,255 字） | 11.42%（单次静默截断） | **100%**（7 轮 `--start-anchor` 分页读全） | **+88.58 pp** |
+| `paper.pdf` `<20` 字无句末标点碎片块数 | 728 块（总 958 原始块） | **4 块**（总 190 正文段） | **-99.5% 碎片** |
+| `attn.pdf` `<20` 字无句末标点碎片块数 | 307 块（总 519 原始块） | **39 块**（总 151 正文段） | **-87.3% 碎片** |
+| `paper.pdf` 上下文与锚点定位效率（`reading_digest` + `candidates.md` vs 原始正文） | 75,626 字纯文本（0% 预绑锚点，需手工翻找定位） | **38,753 字（压缩 48.8%）+ 120 条按节均衡、100% 带 `[pN-bM]` 锚点句级候选** | **-48.8% 上下文开销 + 100% 锚点直达** |
+| `attn.pdf` 上下文与锚点定位效率（`reading_digest` + `candidates.md` vs 原始正文） | 34,430 字纯文本（0% 预绑锚点） | **29,958 字（压缩 13.0%）+ 120 条 100% 带 `[pN-bM]` 锚点句级候选** | **-13.0% 上下文开销 + 100% 锚点直达** |
 | 12 类对抗探针检出率（5 类客观硬错 + 7 类语义/词表/去重提醒） | 0 / 12（0%） | **生产硬拦 5/12（其余 7 项入 `warnings[]` 与 `semantic_review[]`），`--pedantic` 12/12（100%）** | **+100 pp** |
 
-## 4. 一键可复算 Base-Agent vs Skill 10 条断言对照评测（`python3 scripts/benchmark_compare.py --ab-eval`）
+## 4. 真实双 Agent 对照与回归单元测试夹具（`--ab-eval`）
 
-> 原始输入摘录与两组各 10 条完整 JSON 输出均已固化于 `examples/ab_eval_cases.json`（非平台正式案例），任何人运行 `python3 scripts/benchmark_compare.py --ab-eval`（`--strict --pedantic`）均可逐字复算以下结果：
+- **真实同模型（`flash`）双 Agent 对照实测**（`paper.pdf`，8 条断言，非手写夹具）：详见 [real_validation.md](real_validation.md) 与 [real_ab.md](real_ab.md) —— Arm A（无 Skill，5 次调用 / 63 s）在 `verify_nanopub --strict --pedantic` 下报 21 处错误（锚点 0/16、受控词表 37.5%、同页逐字子串命中仅 **8/16 = 50.0%**）；Arm B（加载本 Skill，13 次调用 / 90 s）**8/8（100%）** 通过全部核验且 `result.json`、`bbox` 坐标与四图 RDF 一次全绿。
+- **确定性回归/单元测试夹具（`python3 scripts/benchmark_compare.py --ab-eval`）**：以下为固化于 `examples/ab_eval_cases.json` 的合成单元测试对照（用于本地回归验证核验器拦截能力，非真实 Agent 跑分）：
 
 | 可复算指标（`n = 10` 条断言） | `base_agent_output`（无护栏基线） | `skill_output`（加载本 Skill） | 实跑核验明细 |
 |-|-|-|-|

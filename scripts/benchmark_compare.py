@@ -28,6 +28,10 @@ DEFAULT_AB = os.path.join(os.path.dirname(SCRIPTS), "examples", "ab_eval_cases.j
 def raw_pdf_baseline(path: str) -> dict:
     try:
         import pymupdf as fitz
+        try:
+            fitz.TOOLS.mupdf_display_errors(False)
+        except Exception:
+            pass
     except Exception:
         return {}
     doc = fitz.open(path)
@@ -69,31 +73,51 @@ def paginated_coverage(src_json: str, section_name: str, max_chars: int = 6000) 
     }
 
 
+def _eval_arm_pair(td: str, name: str, md_text: str, base_payload: dict, skill_payload: dict) -> dict:
+    md_p = os.path.join(td, f"{name}.md")
+    open(md_p, "w", encoding="utf-8").write(md_text)
+    src_dir = os.path.join(td, f"src_{name}")
+    subprocess.check_call([sys.executable, os.path.join(SCRIPTS, "ingest_source.py"), "parse", md_p, "--out", src_dir],
+                          stdout=subprocess.DEVNULL)
+    src_json = os.path.join(src_dir, "source.json")
+    out = {}
+    for arm, payload in (("base_agent_output", base_payload), ("skill_output", skill_payload)):
+        arm_p = os.path.join(td, f"{name}_{arm}.json")
+        json.dump(payload, open(arm_p, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+        p = subprocess.run([sys.executable, os.path.join(SCRIPTS, "verify_nanopub.py"), src_json, arm_p, "--strict", "--pedantic"],
+                           capture_output=True, text=True)
+        rep = json.loads(p.stdout)
+        out[arm] = {
+            "exit_code": p.returncode,
+            "all_passed": rep["all_passed"],
+            "error_count": rep["error_count"],
+            "warning_count": rep["warning_count"],
+            "error_codes": [e["code"] for e in rep["errors"]],
+            "metrics": rep["metrics"],
+        }
+    return out
+
+
 def run_ab_eval(ab_path: str = DEFAULT_AB) -> dict:
     fixture = json.load(open(ab_path, encoding="utf-8"))
     with tempfile.TemporaryDirectory() as td:
-        md_p = os.path.join(td, "excerpt.md")
-        open(md_p, "w", encoding="utf-8").write(fixture["source_markdown"])
-        src_dir = os.path.join(td, "src")
-        subprocess.check_call([sys.executable, os.path.join(SCRIPTS, "ingest_source.py"), "parse", md_p, "--out", src_dir],
-                              stdout=subprocess.DEVNULL)
-        src_json = os.path.join(src_dir, "source.json")
-        results = {}
-        for arm in ("base_agent_output", "skill_output"):
-            arm_p = os.path.join(td, f"{arm}.json")
-            json.dump(fixture[arm], open(arm_p, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
-            p = subprocess.run([sys.executable, os.path.join(SCRIPTS, "verify_nanopub.py"), src_json, arm_p, "--strict", "--pedantic"],
-                               capture_output=True, text=True)
-            rep = json.loads(p.stdout)
-            results[arm] = {
-                "exit_code": p.returncode,
-                "all_passed": rep["all_passed"],
-                "error_count": rep["error_count"],
-                "warning_count": rep["warning_count"],
-                "error_codes": [e["code"] for e in rep["errors"]],
-                "metrics": rep["metrics"],
-            }
-        return {"ab_fixture": os.path.basename(ab_path), **results}
+        bio = _eval_arm_pair(td, "bio_circKcnt2", fixture["source_markdown"], fixture["base_agent_output"], fixture["skill_output"])
+        domains = {"bio_circKcnt2": bio}
+        if isinstance(fixture.get("domain_2_ai"), dict):
+            d2 = fixture["domain_2_ai"]
+            domains["ai_transformer"] = _eval_arm_pair(td, "ai_transformer", d2["source_markdown"], d2["base_agent_output"], d2["skill_output"])
+        total_base_err = sum(v["base_agent_output"]["error_count"] for v in domains.values())
+        total_skill_err = sum(v["skill_output"]["error_count"] for v in domains.values())
+        total_skill_np = sum(v["skill_output"]["metrics"]["nanopubs_total"] for v in domains.values())
+        return {
+            "ab_fixture": os.path.basename(ab_path),
+            "domains_evaluated": list(domains.keys()),
+            "total_skill_nanopubs": total_skill_np,
+            "total_base_errors_caught": total_base_err,
+            "total_skill_errors": total_skill_err,
+            "domains": domains,
+            **bio,
+        }
 
 
 def run_one(path: str, runs: int = 1, baseline: bool = False) -> dict:
@@ -127,6 +151,22 @@ def run_one(path: str, runs: int = 1, baseline: bool = False) -> dict:
             cov = paginated_coverage(src_path, "Results", 6000)
             if cov:
                 out["results_pagination_ablation"] = cov
+            raw_chars = sum(len(b.get("text", "")) for b in blocks if b.get("type") != "figure_label")
+            dig_p = os.path.join(td, "reading_digest.md")
+            cnd_p = os.path.join(td, "candidates.md")
+            dig_c = len(open(dig_p, encoding="utf-8").read()) if os.path.exists(dig_p) else 0
+            cnd_txt = open(cnd_p, encoding="utf-8").read() if os.path.exists(cnd_p) else ""
+            cnd_c = len(cnd_txt)
+            n_cand = sum(1 for ln in cnd_txt.splitlines() if ln.startswith("- **CAND"))
+            out["efficiency_gain"] = {
+                "raw_body_chars": raw_chars,
+                "digest_chars": dig_c,
+                "candidates_chars": cnd_c,
+                "pre_extracted_candidates": n_cand,
+                "context_compression_ratio": round((dig_c + cnd_c) / raw_chars, 4) if raw_chars else 0.0,
+                "char_reduction_pct": round((1.0 - (dig_c + cnd_c) / raw_chars) * 100, 1) if raw_chars else 0.0,
+                "anchored_candidates_rate": 1.0 if n_cand > 0 else 0.0,
+            }
         return out
 
 
